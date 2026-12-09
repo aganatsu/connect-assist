@@ -2,8 +2,9 @@
 // registers the Unified zones its scans showed (scan_logs.details_json[].unifiedZone) and advances breakerEngine on the canonical 5m
 // bars (structure_bars_5m). Called by supabase/functions/breaker-shadow (cron). Writes only breaker_shadow_events / _state.
 // No order, position, account, ledger or provider call.
-import { IOV3_PAIRS } from "../iov3/shadowEngine.ts";
-import { resolveShadowParams } from "../iov3/params.ts";
+import { COST_PIPS, IOV3_PAIRS, PIP } from "../iov3/shadowEngine.ts";
+import { staticFloorPips } from "../iov3/params.ts";
+import { applyPairOverrides, mapNestedToFlat } from "../configMapper.ts";
 import { canonical5m } from "../iov3/canonical5m.ts";
 import { addZones, advanceBars, BREAKER_ENGINE_VERSION, initBreakerState, zoneId, type BreakerEvent, type BreakerParams, type BreakerState, type SeenZone } from "./breakerEngine.ts";
 
@@ -15,6 +16,19 @@ const M5 = 300_000;
 export const PAUSE_AFTER_MS = 6 * 3_600_000;
 /** At most this many scans are read per run; a longer backlog continues on the next run. */
 export const MAX_SCANS_PER_RUN = 24;
+
+/**
+ * The breaker's own parameters: pip, cost and the per-pair stop floor — the only values its pretend trades use. Neither the trading
+ * style nor the style overrides change them, so (unlike the V3 shadow, which mirrors the live stop rules and refuses what it cannot
+ * mirror) the breaker runs whatever those settings are. Before 2026-12-09 it borrowed the V3 resolver and so stopped silently on
+ * 2026-11-04 when the account moved to day_trader, then legacy style overrides.
+ */
+export function resolveBreakerParams(raw: unknown, pair: string): { ok: true; params: BreakerParams } | { ok: false; reason: string } {
+  if (!IOV3_PAIRS.includes(pair as typeof IOV3_PAIRS[number])) return { ok: false, reason: `pair ${pair} has no canonical 5m bars` };
+  // deno-lint-ignore no-explicit-any
+  const pc: any = applyPairOverrides(mapNestedToFlat((raw ?? {}) as any), pair);
+  return { ok: true, params: { pair, pip: PIP[pair], costPips: COST_PIPS[pair], minSlPips: staticFloorPips(pc, pair) } };
+}
 
 export const breakerEnabled = (cfg: unknown) => ((cfg as Record<string, any> | null)?.strategy?.breakerShadowEnabled) === true;
 
@@ -60,8 +74,8 @@ export async function runBreakerShadow(db: Client, nowMs: number): Promise<Break
     const userId = row.user_id;
     const params = new Map<string, BreakerParams>();
     for (const pair of IOV3_PAIRS) {
-      const r = resolveShadowParams(row.config_json, pair);
-      if (r.ok) params.set(pair, { pair, pip: r.params.pip, costPips: r.params.costPips, minSlPips: r.params.minSlPips });
+      const r = resolveBreakerParams(row.config_json, pair);
+      if (r.ok) params.set(pair, r.params);
       else out.push({ user: userId.slice(0, 8), pair, skipped: r.reason, events: 0 });
     }
     // latest state per pair (fresh start when missing or stale)

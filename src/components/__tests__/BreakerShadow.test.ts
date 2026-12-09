@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 vi.mock("@/integrations/supabase/client", () => ({ supabase: {} }));
-const { foldBreakers, breakerTotals } = await import("@/lib/breakerShadow");
+const { foldBreakers, breakerTotals, breakerLiveness, breakerCovers, BREAKER_PAIRS, BREAKER_STALE_MS } = await import("@/lib/breakerShadow");
 
 /** Zone Story → Breakers reads the breaker shadow's events; Bot Config → "Breaker Shadow" is the switch the runner reads. */
 const Z = "EUR/USD|long|11000.0|11010.0";
@@ -42,5 +42,27 @@ describe("breaker shadow", () => {
   it("the Breakers section sits under both Zone Story placements", () => {
     const view = readFileSync(resolve(__dirname, "..", "..", "pages", "BotView.tsx"), "utf8");
     expect(view.match(/<V3StoryPanel symbol=\{d\.pair\} \/>\s*<BreakerStoryPanel symbol=\{d\.pair\} \/>/g)?.length).toBe(2);
+  });
+  it("says whether it is recording: last state within 3 hours = recording, older = stopped, unreadable = unknown (never 'fine')", () => {
+    const now = Date.parse("2026-12-09T16:00:00Z");
+    expect(breakerLiveness("2026-12-09T15:10:00Z", now)).toEqual({ kind: "live", asOf: "2026-12-09T15:10:00Z" });
+    expect(breakerLiveness("2026-11-04T13:54:59.999Z", now)).toEqual({ kind: "stale", asOf: "2026-11-04T13:54:59.999Z" });
+    expect(breakerLiveness(new Date(now - BREAKER_STALE_MS - 1).toISOString(), now).kind).toBe("stale");
+    expect(breakerLiveness(null, now)).toEqual({ kind: "never" });
+    expect(breakerLiveness(undefined, now)).toEqual({ kind: "unknown" });
+  });
+  it("covers exactly the pairs the runner can process (IOV3_PAIRS), and the panel says so", () => {
+    const eng = readFileSync(resolve(__dirname, "..", "..", "..", "supabase", "functions", "_shared", "iov3", "shadowEngine.ts"), "utf8");
+    const m = eng.match(/export const IOV3_PAIRS = \[([^\]]+)\]/);
+    expect(m && JSON.parse(`[${m[1]}]`)).toEqual([...BREAKER_PAIRS]);
+    expect([breakerCovers("USD/JPY"), breakerCovers("AUD/USD"), breakerCovers("XAU/USD")]).toEqual([true, false, false]);
+    const panel = readFileSync(resolve(__dirname, "..", "BreakerStoryPanel.tsx"), "utf8");
+    expect(panel).toContain("Not recording since");
+    expect(panel).toContain('!zones.length && live.kind !== "stale"');
+  });
+  it("the runner no longer borrows the V3 resolver (which refuses day_trader and legacy style overrides)", () => {
+    const run = readFileSync(resolve(__dirname, "..", "..", "..", "supabase", "functions", "_shared", "breaker", "breakerRun.ts"), "utf8");
+    expect(run).not.toContain("resolveShadowParams(");
+    expect(run).toContain("resolveBreakerParams(row.config_json, pair)");
   });
 });

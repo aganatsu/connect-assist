@@ -28,6 +28,27 @@ export async function breakerEvents(pair: string, sinceIso: string | null): Prom
   return data ?? [];
 }
 
+/** The pairs the breaker shadow covers: those with canonical 5m bars (= IOV3_PAIRS in supabase/functions/_shared/iov3/shadowEngine.ts). */
+export const BREAKER_PAIRS = ["EUR/USD", "GBP/USD", "USD/JPY", "CHF/JPY", "NZD/CAD", "NZD/CHF"] as const;
+export const breakerCovers = (pair: string) => (BREAKER_PAIRS as readonly string[]).includes(pair);
+/** While running, the breaker writes its state at least hourly, even when nothing happens (it trails real time by ~30 minutes). */
+export const BREAKER_STALE_MS = 3 * 3_600_000;
+
+/** When the breaker shadow last checked this pair. null = never; undefined = the app cannot read it (owner read not granted yet). */
+export async function breakerLastChecked(pair: string): Promise<string | null | undefined> {
+  const { data, error } = await db.from("breaker_shadow_state").select("as_of").eq("pair", pair).order("seq", { ascending: false }).limit(1);
+  if (error) return undefined;
+  return data?.[0]?.as_of ?? null;
+}
+
+export type BreakerLiveness = { kind: "unknown" } | { kind: "never" } | { kind: "live" | "stale"; asOf: string };
+/** Recording or not, from the last state the runner wrote. "unknown" when it cannot be read — never shown as "fine". */
+export function breakerLiveness(asOf: string | null | undefined, nowMs: number): BreakerLiveness {
+  if (asOf === undefined) return { kind: "unknown" };
+  if (asOf === null) return { kind: "never" };
+  return { kind: nowMs - Date.parse(asOf) > BREAKER_STALE_MS ? "stale" : "live", asOf };
+}
+
 /** One record per zone that flipped, newest flip first (zones that were only seen are left out). */
 export function foldBreakers(rows: BreakerEventRow[]): BreakerZoneView[] {
   const m = new Map<string, BreakerZoneView>();
