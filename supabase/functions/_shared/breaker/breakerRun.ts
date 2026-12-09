@@ -5,6 +5,7 @@
 import { COST_PIPS, IOV3_PAIRS, PIP } from "../iov3/shadowEngine.ts";
 import { staticFloorPips } from "../iov3/params.ts";
 import { applyPairOverrides, mapNestedToFlat } from "../configMapper.ts";
+import { resolveBreakerLive } from "./breakerLive.ts";
 import { canonical5m } from "../iov3/canonical5m.ts";
 import { addZones, advanceBars, BREAKER_ENGINE_VERSION, initBreakerState, zoneId, type BreakerEvent, type BreakerParams, type BreakerState, type SeenZone } from "./breakerEngine.ts";
 
@@ -30,7 +31,8 @@ export function resolveBreakerParams(raw: unknown, pair: string): { ok: true; pa
   return { ok: true, params: { pair, pip: PIP[pair], costPips: COST_PIPS[pair], minSlPips: staticFloorPips(pc, pair) } };
 }
 
-export const breakerEnabled = (cfg: unknown) => ((cfg as Record<string, any> | null)?.strategy?.breakerShadowEnabled) === true;
+/** The runner works when the shadow is on OR Breaker Live is on (Live places real orders on the flips this runner finds). */
+export const breakerEnabled = (cfg: unknown) => ((cfg as Record<string, any> | null)?.strategy?.breakerShadowEnabled) === true || resolveBreakerLive(cfg);
 
 /** The Unified zones one scan's details showed, per pair. */
 export function zonesFromScan(details: unknown, scanT: number, pipOf: (pair: string) => number | null): SeenZone[] {

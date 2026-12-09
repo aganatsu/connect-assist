@@ -185,7 +185,9 @@ Deno.test("wiring: Route 2 orders are placed only through placeRoute2Order; no d
   const i = scanner.indexOf("const movedOrders = (stalePending ?? [])");
   const j = scanner.indexOf("const placement = await placeRoute2Order(");
   assert(!/terminal_reason: "CANCELLED_SUPERSEDED"/.test(scanner.slice(i, j)), "supersede cancel happens inside the RPC");
-  assert(scanner.includes('.select("order_id, entry_price, signal_id")'));
+  // entry_zone_type added 2026-12-09 so the normal path can leave Breaker Live orders alone.
+  assert(scanner.includes('.select("order_id, entry_price, signal_id, entry_zone_type")'));
+  assert(scanner.includes("const stalePending = (stalePendingAll ?? []).filter((o: any) => !isBreakerOrder(o));"));
 });
 
 Deno.test("wiring: new orders fail closed on attribution, with an explicit decision-log outcome", () => {

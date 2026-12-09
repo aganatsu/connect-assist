@@ -160,6 +160,7 @@ import { STRUCTURE_PAIRS } from "../_shared/structure/canonicalBars.ts";
 import { recordBrokerClose, recordBrokerOpen, recordBrokerOpenSkipped } from "../_shared/brokerPriceLog.ts";
 import { isV3Order, latestDecision, legAsImpulse, loadOnContext, planFromDecision, v3TrendNow, v3ZoneType, fxOpenAt, V3_ENGINE_VERSION, type OnContext, type ShadowDecisionRow } from "../_shared/iov3/onMode.ts";
 import { biasNow as s15BiasNow, closedBars, isScalper15Order, planScalper15, plannedR as s15PlannedR, resolveScalper15, S15_ZONE_PREFIX } from "../_shared/scalper15.ts";
+import { BREAKER_DEAD_REASON, BREAKER_LIVE_PAIRS, BREAKER_ORDER_TTL_MS, BRK_ZONE_PREFIX, breakerTouchSignal, isBreakerOrder, orderForFlip, planBreakerOrders, resolveBreakerLive } from "../_shared/breaker/breakerLive.ts";
 import {
   detectSession as sharedDetectSession,
   toNYTime as sharedToNYTime,
@@ -2525,6 +2526,8 @@ export async function runScanForUser(supabase: any, userId: string, opts?: { isM
     return _v3TrendCache.get(symbol)!;
   };
 
+  // ── Breaker Live (Bot Config → "Breaker Live") ── inert unless config_json.strategy.breakerLiveEnabled === true.
+  const brkLive = resolveBreakerLive((config as any).__rawConfigJson ?? null);
   // ── Scalper15 (Bot Config → "15m Impulse Scalper") ── inert unless config_json.strategy.scalper15Enabled === true.
   // Scalper style only: its Route 2 hunt confirms on 5m, which is what the strategy was specified (and backtested) with.
   const s15 = resolveScalper15((config as any).__rawConfigJson ?? null);
@@ -3836,7 +3839,7 @@ export async function runScanForUser(supabase: any, userId: string, opts?: { isM
             console.warn(`[pending] V3 trend check error for ${pending.symbol}: ${v3Err?.message}`);
           }
         }
-        if ((config as any).thesisValidationEnabled !== false && !isV3Order(pending) && !isScalper15Order(pending)) {
+        if ((config as any).thesisValidationEnabled !== false && !isV3Order(pending) && !isScalper15Order(pending) && !isBreakerOrder(pending)) {
           try {
             const thesisStyleAware = (config as any).thesisDirectionStyleAware === true;
             // Inputs built by _shared/thesisInputs.ts — the SAME builder the scanner's
@@ -4142,7 +4145,9 @@ export async function runScanForUser(supabase: any, userId: string, opts?: { isM
           // near the zone. Beyond zoneChaseMaxZoneWidths it resets like any
           // other exit — filling at market that far away is a chase against a
           // zone-derived stop, not the setup that was staged.
-          const resetsHuntRaw = zoneExitAware ? zoneExit !== "inside" && zoneExit !== "left_favourable" : zoneExit !== "inside";
+          // A Breaker Live order is a plain limit order: once touched it fills on this poll, so leaving the zone never resets it.
+          const resetsHuntRaw = isBreakerOrder(pending) ? false
+            : zoneExitAware ? zoneExit !== "inside" && zoneExit !== "left_favourable" : zoneExit !== "inside";
           if (zoneExit !== "inside" && !resetsHuntRaw) {
             console.log(`[pending] ${pending.symbol} ${pending.direction} — price left zone favourably (${currentPrice}), keeping the hunt alive`);
           }
@@ -4237,14 +4242,17 @@ export async function runScanForUser(supabase: any, userId: string, opts?: { isM
           }
 
           // Run zone confirmation detection (delegates to confirmationHierarchy first, falls back to legacy tiers)
-          const confirmationSignal = detectZoneConfirmation(
-            confirmCandles,
-            pending.direction as "long" | "short",
-            resolveZoneConfirmationConfig((config as any).__rawConfigJson),
-            zoneTouchIdx,
-            pending.symbol,
-            (zoneLow > 0 && zoneHigh > 0) ? { zoneHigh, zoneLow } : undefined,
-          );
+          // Breaker Live (plain limit order, owner decision 2026-12-09): the recorded touch IS the entry — no 5m confirmation.
+          const confirmationSignal = isBreakerOrder(pending)
+            ? breakerTouchSignal(confirmCandles.length, entryPrice) as any
+            : detectZoneConfirmation(
+              confirmCandles,
+              pending.direction as "long" | "short",
+              resolveZoneConfirmationConfig((config as any).__rawConfigJson),
+              zoneTouchIdx,
+              pending.symbol,
+              (zoneLow > 0 && zoneHigh > 0) ? { zoneHigh, zoneLow } : undefined,
+            );
 
           if (!confirmationSignal) {
             // No confirmation yet — keep hunting (all 3 tiers checked)
@@ -5983,6 +5991,177 @@ export async function runScanForUser(supabase: any, userId: string, opts?: { isM
       },
     };
 
+    // ══ Breaker Live (Bot Config → "Breaker Live"; owner decision 2026-12-09, _shared/breaker/breakerLive.ts) ═══════════
+    // A Unified zone a 30-minute candle closed through flips to the other side; the breaker runner records the flip with an
+    // entry E, stop S and 1.5R target T. ON places that as a real Route 2 limit order — risk gates enforce, the legacy strategy
+    // gates only record, Route 2's geometry / sizing / dry run / broker mirroring apply — and the hunt fills it on the touch
+    // (plain limit order: no 5m confirmation). Additive: it never replaces the pair's normal decision, and nothing else
+    // supersedes it. Untouched orders are cancelled when the runner's record says the flip failed, expired or played out.
+    if (brkLive && BREAKER_LIVE_PAIRS.includes(pair)) {
+      const brkNote = (outcome: string, why: string, extra: Record<string, unknown> = {}) => { (detail as any).breaker = { outcome, reason: why, ...extra }; };
+      try {
+        const brkSpec = SPECS[pair] || SPECS["EUR/USD"];
+        const brkNow = Date.now();
+        const { data: brkRows, error: brkErr } = await supabase.from("breaker_shadow_events").select("zone_id,arm,type,t,payload")
+          .eq("user_id", userId).eq("pair", pair).gte("t", new Date(brkNow - BREAKER_ORDER_TTL_MS - 7 * 86_400_000).toISOString()).order("t").limit(2000);
+        if (brkErr) throw new Error(`breaker events: ${brkErr.message}`);
+        const brkPlan = planBreakerOrders(brkRows ?? [], brkNow);
+        // Every breaker order on the pair placed inside the watch window, in ANY status: a flip whose order already filled or
+        // was cancelled must not be placed again while the runner (which trails the market) has not yet recorded the touch.
+        const { data: brkRecentOrders, error: brkOrdErr } = await supabase.from("pending_orders").select("order_id,entry_price,direction,entry_zone_type,status,placed_at")
+          .eq("user_id", userId).eq("bot_id", BOT_ID).eq("symbol", pair).gte("placed_at", new Date(brkNow - BREAKER_ORDER_TTL_MS - 3_600_000).toISOString());
+        if (brkOrdErr) throw new Error(`breaker orders: ${brkOrdErr.message}`);
+        const brkAll = (brkRecentOrders ?? []).filter((o: any) => isBreakerOrder(o));
+        const brkOrders = brkAll.filter((o: any) => o.status === "pending" || o.status === "awaiting_confirmation");
+        const brkEverPlaced = (fl: { flipAt: number } & Parameters<typeof orderForFlip>[1]) =>
+          orderForFlip(brkAll.filter((o: any) => Date.parse(o.placed_at) >= fl.flipAt), fl, brkSpec.pipSize);
+        // Untouched orders on flips that are over. A touched order is left to the hunt (it fills on the next poll).
+        const brkCancelled: string[] = [];
+        for (const o of brkOrders) {
+          if (o.status !== "pending") continue;
+          const flip = brkPlan.live.find((f) => orderForFlip([o], f, brkSpec.pipSize));
+          if (flip) continue;
+          const deadZone = [...brkPlan.dead.keys()].find((z) => { const r = (brkRows ?? []).find((x: any) => x.zone_id === z && x.type === "flipped"); return r && o.direction === r.payload?.flipDir && Math.abs(Number(o.entry_price) - Number(r.payload?.E)) <= brkSpec.pipSize * 0.5; });
+          const why = deadZone ? (BREAKER_DEAD_REASON[brkPlan.dead.get(deadZone)!] ?? brkPlan.dead.get(deadZone)!) : "its flip is no longer live";
+          await supabase.from("pending_orders").update({ status: "cancelled", cancel_reason: `Breaker: ${why}`, resolved_at: new Date().toISOString() })
+            .eq("order_id", o.order_id).eq("user_id", userId).eq("status", "pending");
+          brkCancelled.push(o.order_id);
+        }
+        const f = brkPlan.place;
+        if (!f) brkNote("no_new_flip", brkPlan.live.length ? "Breaker: the live flip already has its order or its limit arm started" : "Breaker: no live flip on this pair", { cancelled: brkCancelled });
+        else if (brkEverPlaced(f)) { const o = brkEverPlaced(f); brkNote("order_kept", `Breaker: order ${o.order_id} (${o.status}) already placed for the ${f.dir} flip at ${f.E}`, { cancelled: brkCancelled }); }
+        else if (isPaused) brkNote("paused", "Breaker: account paused / entries locked");
+        else if (brkSpec.type !== "crypto" && !fxOpenAt(brkNow)) brkNote("no_order", "Breaker: FX closed");
+        else {
+          const brkGates = (await runSafetyGates(
+            supabase, userId, pair, f.dir, analysis, pairConfig, account, openPosArr, dailyCandles.length >= 10 ? dailyCandles : null,
+            rateMap, null, null, propFirmGateResult?.enabled || false,
+          )).map((g: any) => {
+            const k = gateKeyOf(g);
+            if (!k || !V3_LOGGED_ONLY_GATE_IDS.has(k)) return g;
+            return g.passed ? { ...g, loggedOnly: true, wouldBlock: false } : { ...g, passed: true, loggedOnly: true, wouldBlock: true, reason: `[Breaker: recorded only] ${g.reason}` };
+          });
+          const brkBlocking = brkGates.filter((g: any) => !g.passed);
+          const brkRatio = Math.abs(f.T - f.E) / Math.abs(f.E - f.S);
+          const brkH1Atr = hourlyCandles.length >= 15 ? calculateATR(hourlyCandles, 14) : null;
+          const brkCfg = (config as any).__configVersion as string | null;
+          if (brkBlocking.length) brkNote("risk_blocked", `Breaker: ${brkBlocking.map((g: any) => g.reason).join("; ")}`, { flip: f });
+          else if (propFirmGateResult.enabled && !propFirmGateResult.allowed) brkNote("risk_blocked", `Breaker: risk profile — ${propFirmGateResult.reason}`, { flip: f });
+          else if (!(typeof brkCfg === "string" && /^[0-9a-f]{32}$/.test(brkCfg))) brkNote("attribution_invalid", "Breaker: canonical config hash unavailable", { flip: f });
+          else {
+            const brkGeo = shadowRoute2Geometry({
+              direction: f.dir, limit: f.E, lastPrice: analysis.lastPrice, h1Atr: brkH1Atr,
+              marketSL: f.S, tpRatio: brkRatio, stopAnchor: "limit",
+              swingSL: f.S, impulseSL: null, impulseCapPips: null, minSlPips: 1e-6,
+              pipSize: brkSpec.pipSize, symbol: pair, rateMap, commissionPerLot: avgCommissionPerLot,
+              orderRRMin: simp.orderRRMin, rrGateMode: simp.rrGateMode, sizingMode: simp.sizingMode, balance,
+              riskPercent: simp.riskPercent, maxLotsPerTrade: simp.maxLotsPerTrade,
+              legacyLots: (entry: number, stop: number) => computePositionSize({
+                balance, riskPercent: pairRiskPercent, entryPrice: entry, stopLoss: stop, symbol: pair,
+                method: (pairConfig as any).positionSizingMethod || "percent_risk", fixedLotSize: (pairConfig as any).fixedLotSize,
+                atrValue: atrForConsumers, atrVolatilityMultiplier: (pairConfig as any).atrVolatilityMultiplier, rateMap, commissionPerLot: avgCommissionPerLot,
+              }).lots,
+              halveLegacy: false,
+            });
+            const brkTol = brkSpec.pipSize * 0.01;
+            if (!brkGeo.ok) brkNote(brkGeo.status, `Breaker: ${brkGeo.reason}`, { flip: f });
+            else if (Math.abs(brkGeo.stop - f.S) > brkTol || Math.abs(brkGeo.target - f.T) > brkTol) brkNote("geometry_mismatch", `Breaker: Route 2 stop/target ${brkGeo.stop}/${brkGeo.target} ≠ flip ${f.S}/${f.T}`, { flip: f });
+            else {
+              const brkPlacedAt = new Date(brkNow).toISOString();
+              const brkExpiresAt = new Date(f.flipAt + BREAKER_ORDER_TTL_MS).toISOString();
+              const brkZl = f.zl ?? Math.min(f.E, f.S), brkZh = f.zh ?? Math.max(f.E, f.S);
+              const brkTelem = buildRoute2OrderTelemetry({
+                zoneId: route2ZoneId(pair, `${f.tfMin}m`, f.dir, brkZh, brkZl), zoneTimeframe: `${f.tfMin}m`, zoneCreatedAt: null,
+                pendingCreatedAt: brkPlacedAt, entrySource: "zoneMid", pendingEntryPrice: f.E, currentPriceAtCreation: analysis.lastPrice,
+                h1Atr: brkH1Atr, distanceAtr: brkGeo.distanceAtr, initialStopLoss: brkGeo.stop, initialTakeProfit: brkGeo.target,
+                configHash: brkCfg, wouldHaveBeenRoute1: false, zoneStory: null,
+              });
+              const brkExitFlags = {
+                trailingStopEnabled: pairConfig.trailingStopEnabled, trailingStopPips: pairConfig.trailingStopPips, trailingStopActivation: pairConfig.trailingStopActivation,
+                trailingStopActivated: false, trailingStopLevel: null as number | null,
+                breakEvenEnabled: pairConfig.breakEvenEnabled, breakEvenPips: pairConfig.breakEvenPips, breakEvenOffsetPips: pairConfig.breakEvenOffsetPips, breakEvenActivated: false,
+                partialTPEnabled: pairConfig.partialTPEnabled, partialTPPercent: pairConfig.partialTPPercent, partialTPLevel: pairConfig.partialTPLevel, partialTPActivated: false,
+                maxHoldEnabled: pairConfig.maxHoldEnabled, maxHoldHours: pairConfig.maxHoldHours, tpRatio: brkRatio,
+              };
+              const brkCtx = { zoneId: f.zoneId, flipAt: new Date(f.flipAt).toISOString(), tfMin: f.tfMin, zone: { type: f.zoneType, low: f.zl, high: f.zh },
+                plan: { limit: f.E, sl: f.S, tp: f.T, plannedR: brkRatio }, entry: "plain limit order (no confirmation)" };
+              const brkRoute2Stop = { ...(brkGeo.route2Stop as Record<string, unknown>), floorPips: null, source: "breaker" };
+              const brkRow: Record<string, unknown> = {
+                user_id: userId, bot_id: BOT_ID, order_id: crypto.randomUUID().slice(0, 8), ...brkTelem,
+                symbol: pair, direction: f.dir, order_type: "limit", entry_price: f.E,
+                frozen_strategy_context: buildFrozenDecision({
+                  route: "pending-order", balanceAtEntry: balance, riskPercent: pairRiskPercent, sizeLots: brkGeo.size, entryPrice: f.E,
+                  stopAtEntry: brkGeo.stop, pipSize: brkSpec.pipSize, slFloor: null, sizing: { mode: simp.sizingMode, plannedSizing: brkGeo.plannedSizing },
+                  tradingStyle: config.tradingStyle?.mode ?? null, leg: null,
+                }),
+                current_price: analysis.lastPrice, stop_loss: brkGeo.stop, take_profit: brkGeo.target, size: brkGeo.size,
+                entry_zone_type: `${BRK_ZONE_PREFIX}-${f.zoneType || "ZONE"}`, entry_zone_low: brkZl, entry_zone_high: brkZh,
+                refined_zone_low: brkZl, refined_zone_high: brkZh, status: "pending",
+                expiry_minutes: Math.max(1, Math.round((f.flipAt + BREAKER_ORDER_TTL_MS - brkNow) / 60_000)), expires_at: brkExpiresAt,
+                signal_reason: JSON.stringify({ bot: BOT_ID, summary: `Breaker — ${f.dir === "long" ? "broken sell zone, now a buy zone" : "broken buy zone, now a sell zone"} (${f.tfMin}-minute close through it), plain limit, ${brkRatio.toFixed(2)}R`,
+                  breaker: brkCtx, gates: brkGates, originalSL: brkGeo.stop, originalTP: brkGeo.target, exitFlags: brkExitFlags }),
+                setup_type: "breaker", setup_confidence: null,
+                exit_flags: brkExitFlags, placed_at: brkPlacedAt,
+                dry_run: dryRunActive, dry_run_context: dryRunActive ? { switches: simp, breaker: brkCtx, orderRR: brkGeo.orderRR, route2Stop: brkRoute2Stop, plannedSizing: brkGeo.plannedSizing } : null,
+                config_hash: brkCfg,
+              };
+              const pfDecision = propFirmGateResult.decision;
+              const brkAttr = buildAttribution({
+                signalId: crypto.randomUUID(), decisionId: cap.id as string, scanCycleId, userId, botId: BOT_ID,
+                symbol: pair, direction: f.dir, dryRun: dryRunActive, decisionAt: brkPlacedAt, configVersion: brkCfg,
+                strategyVersion: String((brkTelem as any).strategy_version ?? "unknown"), switches: simp, legacyRiskPercent: pairConfig.riskPerTrade,
+                management: { breakEvenEnabled: pairConfig.breakEvenEnabled, trailingStopEnabled: pairConfig.trailingStopEnabled,
+                  partialTPEnabled: pairConfig.partialTPEnabled, maxHoldEnabled: pairConfig.maxHoldEnabled, maxHoldHours: pairConfig.maxHoldHours },
+                caps: resolvePositionCaps((pairConfig as any).__rawConfigJson, "placement", pairConfig), impulseSlCapMultiplier: pairConfig.impulseSlCapMultiplier,
+                riskProfileVersion: propFirmGateResult.enabled ? (propFirmGateResult.profileVersion ?? null) : null,
+                entrySource: "zoneMid", izGateMode: "hard", gamePlanEnabled: (config as any).gamePlanEnabled !== false,
+                gamePlanContext: (pairConfig as any)._gamePlanContext ?? null, directionVerdict: null,
+                impulse: { hasZone: true, selectedTF: `${f.tfMin}m`, impulse: null, bestZone: { type: `${BRK_ZONE_PREFIX}-${f.zoneType || "ZONE"}`, low: brkZl, high: brkZh } },
+                obFvgZone: null, unifiedDetected: null, unifiedComparison: null,
+                factors: analysis.factors ?? null,
+                gates: brkGates as any, ictFvgGate: null, orderRR: brkGeo.orderRR as any, loggedOnlyWouldBlock: brkGates.filter((g: any) => g.wouldBlock).map((g: any) => ({ gateId: gateKeyOf(g) ?? "unclassified", reason: String(g.reason) })),
+                tpSmallGate: null,
+                riskGate: propFirmGateResult.enabled ? {
+                  enabled: true, allowed: propFirmGateResult.allowed, reason: propFirmGateResult.reason,
+                  severity: pfDecision?.severity ?? null, trading_day: propFirmGateResult.tradingDay ?? null,
+                  day_start_balance: pfDecision?.dayStartBalance ?? null, equity: pfDecision?.equity ?? null,
+                  daily_loss_usd: pfDecision?.dailyLossUsd ?? null, thresholds: pfDecision?.thresholds ?? null,
+                } : { enabled: false, allowed: true, reason: "no active risk profile" },
+                zoneId: (brkTelem as any).zone_id ?? null, entryDepth: null,
+                limitPrice: f.E, stopPrice: brkGeo.stop, targetPrice: brkGeo.target, pipSize: brkSpec.pipSize,
+                route2Stop: brkRoute2Stop as any, plannedSizing: brkGeo.plannedSizing as any, balance, expiresAt: brkExpiresAt,
+              });
+              // A newer flip replaces an older UNTOUCHED breaker order on the pair; touched ones are left to fill.
+              const brkSupersede = brkOrders.filter((o: any) => o.status === "pending" && !brkCancelled.includes(o.order_id))
+                .map((o: any) => ({ order_id: o.order_id, cancel_reason: "Breaker: superseded by a newer flip" }));
+              const brkPlacement = await placeRoute2Order(supabase, { attribution: brkAttr, order: brkRow, supersede: brkSupersede });
+              if (brkPlacement.outcome === "placed") {
+                brkNote("order_placed", `Breaker: ${f.dir.toUpperCase()} limit ${f.E} · SL ${brkGeo.stop} · TP ${brkGeo.target} (${brkRatio.toFixed(2)}R) · ${brkGeo.size} lots`, { flip: f, superseded: brkPlacement.superseded });
+                console.log(`[breaker] ${pair} ${(detail as any).breaker.reason}`);
+                if (!dryRunActive && telegramChatIds.length > 0 && shouldNotify("zone_setup_active")) {
+                  const msg = `⚡ <b>Breaker Setup ACTIVE</b>\n\n<b>Symbol:</b> ${pair}\n<b>Direction:</b> ${f.dir.toUpperCase()}\n<b>Limit:</b> ${f.E}\n<b>SL:</b> ${brkGeo.stop}\n<b>TP:</b> ${brkGeo.target} (${brkRatio.toFixed(2)}R)`;
+                  await Promise.all(telegramChatIds.map(async (chatId: string) => {
+                    try {
+                      await fetch(`${Deno.env.get("SUPABASE_URL")}/functions/v1/telegram-notify`, {
+                        method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")}` },
+                        body: JSON.stringify({ chat_id: chatId, message: msg }),
+                      });
+                    } catch (e: any) { console.warn(`Telegram notify failed [${chatId}]:`, e?.message); }
+                  }));
+                }
+              } else {
+                brkNote(brkPlacement.outcome, `Breaker: order not placed — ${brkPlacement.code}: ${brkPlacement.error ?? ""}`, { flip: f });
+                console.warn(`[breaker] ${pair} ${(detail as any).breaker.reason}`);
+              }
+            }
+          }
+        }
+      } catch (e: any) {
+        brkNote("error", `Breaker: ${e?.message ?? e}`);
+        console.warn(`[breaker] ${pair} ${e?.message ?? e}`);
+      }
+    }
+
     // ══ Impulse-on-V3 ON (step 4b; owner decisions D1 = a, S1, S2, S3) ════════════════════════════════════════════════
     // On a V3 pair under ON, the order is the SHADOW'S OWN decision (onMode.planFromDecision), placed through the real
     // Route 2 path: risk gates enforce, the legacy strategy gates only record, the stop/target/size come from the scanner's own
@@ -6106,7 +6285,7 @@ export async function runScanForUser(supabase: any, userId: string, opts?: { isM
         v3Skip("attribution_invalid", `V3 ON (${v3Arm}): attribution build failed — ${e?.message ?? e}`); continue;
       }
       // ON owns the V3 pair: a new V3 order replaces every live order on it (the shadow's supersede rule)
-      const v3Supersede = (v3Live ?? []).map((o: any) => ({ order_id: o.order_id, cancel_reason: `V3 ON (${v3Arm}): superseded by the ${plan.decisionAt} V3 decision` }));
+      const v3Supersede = (v3Live ?? []).filter((o: any) => !isBreakerOrder(o)).map((o: any) => ({ order_id: o.order_id, cancel_reason: `V3 ON (${v3Arm}): superseded by the ${plan.decisionAt} V3 decision` }));
       const v3Placement = await placeRoute2Order(supabase, { attribution: v3Attr!, order: v3Row, supersede: v3Supersede });
       (detail as any).v3On = { arm: v3Arm, decisionAt: plan.decisionAt, outcome: v3Placement.outcome, superseded: v3Placement.superseded, orderRR: v3Geo.orderRR };
       if (v3Placement.outcome === "placed") {
@@ -6279,7 +6458,7 @@ export async function runScanForUser(supabase: any, userId: string, opts?: { isM
       }
       // Scalper15 owns the pair: a new order replaces every live order on it (untouched Scalper15 orders on an old zone,
       // and any Impulse order left from before the switch).
-      const s15Supersede = (s15Live ?? []).map((o: any) => ({ order_id: o.order_id, cancel_reason: "Scalper15: superseded by a new 15m zone" }));
+      const s15Supersede = (s15Live ?? []).filter((o: any) => !isBreakerOrder(o)).map((o: any) => ({ order_id: o.order_id, cancel_reason: "Scalper15: superseded by a new 15m zone" }));
       const s15Placement = await placeRoute2Order(supabase, { attribution: s15Attr!, order: s15Row, supersede: s15Supersede });
       (detail as any).scalper15 = { ...((detail as any).scalper15 ?? {}), outcome: s15Placement.outcome, superseded: s15Placement.superseded, orderRR: s15Geo.orderRR };
       if (s15Placement.outcome === "placed") {
@@ -8359,11 +8538,13 @@ export async function runScanForUser(supabase: any, userId: string, opts?: { isM
           // ── Replace stale pending: expire any existing pending order for same symbol+direction ──
           // Market evolves — a new setup for the same symbol/direction is a different trade idea
           // with different entry zone and SL/TP. Expire the old one and insert fresh.
-          const { data: stalePending } = await supabase.from("pending_orders")
-            .select("order_id, entry_price, signal_id")
+          const { data: stalePendingAll } = await supabase.from("pending_orders")
+            .select("order_id, entry_price, signal_id, entry_zone_type")
             .eq("user_id", userId).eq("bot_id", BOT_ID)
             .eq("symbol", pair).eq("direction", analysis.direction)
             .eq("status", "pending");
+          // Breaker Live orders are their own trade idea with their own lifecycle: never refreshed or superseded here.
+          const stalePending = (stalePendingAll ?? []).filter((o: any) => !isBreakerOrder(o));
           // Measured 2026-09-06 over 60 days: 400 of 645 cancellations were
           // "superseded", and 309 of those 400 replaced the order at the
           // IDENTICAL entry price. Average movement on the rest was under a
