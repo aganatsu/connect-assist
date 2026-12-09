@@ -1,6 +1,7 @@
 import { assert, assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
 import { FakeDb } from "../scannerHarness.ts";
-import { breakerEnabled, MAX_SCANS_PER_RUN, PAUSE_AFTER_MS, runBreakerShadow, zonesFromScan } from "../../../functions/_shared/breaker/breakerRun.ts";
+import { breakerEnabled, MAX_SCANS_PER_RUN, PAUSE_AFTER_MS, resolveBreakerParams, runBreakerShadow, zonesFromScan } from "../../../functions/_shared/breaker/breakerRun.ts";
+import { resolveShadowParams } from "../../../functions/_shared/iov3/params.ts";
 
 /** The breaker runner against an in-memory store: the switch, zones read from scan details, the 5m lifecycle, re-runs, no trading writes. */
 
@@ -24,9 +25,10 @@ function m5Rows() {
 }
 const detail = (pair: string, low: number, high: number, direction: string) => ({ pair, unifiedZone: { hasZone: true, state: "watching", selectedTF: "1H", zone: { type: "FVG", low, high }, impulse: { direction } } });
 const withPrice = (d: ReturnType<typeof detail>, currentPrice: number) => ({ ...d, unifiedZone: { ...d.unifiedZone, price: { currentPrice } } });
-function seed(on = true) {
+function seed(on = true, tweak: (c: Record<string, any>) => void = () => {}) {
+  const cfg = config(on); tweak(cfg);
   return new FakeDb({
-    bot_configs: [{ user_id: USER, connection_id: null, config_json: config(on) }],
+    bot_configs: [{ user_id: USER, connection_id: null, config_json: cfg }],
     scan_logs: [{ user_id: USER, created_at: iso(T0 - 10 * 60_000), details_json: [{ __meta: true }, withPrice(detail("EUR/USD", 1.1000, 1.1010, "bullish"), 1.1030), { pair: "GBP/USD", unifiedZone: { hasZone: false } }] }],
     structure_bars_5m: m5Rows(),
   });
@@ -87,6 +89,40 @@ Deno.test("a state older than the pause window starts fresh, and what it still h
   const st = db.rows("breaker_shadow_state").filter((x) => x.pair === "EUR/USD").sort((a, b) => (b.seq as number) - (a.seq as number))[0];
   assertEquals([st.seq, (st.state as { pos: { L: unknown } }).pos.L], [5, null]);
 });
+
+// 2026-12-09: the owner's account moved to day_trader (2026-11-04) and then to legacy style overrides (2026-11-05); the breaker borrowed
+// the V3 resolver, which refuses both, so it stopped writing anything — silently — for five weeks with the switch on.
+const legacy = (c: Record<string, any>) => { c.simplification = { ...(c.simplification ?? {}), styleOverridesMode: "legacy" }; };
+const dayTrader = (c: Record<string, any>) => { c.tradingStyle = { ...(c.tradingStyle ?? {}), mode: "day_trader" }; };
+
+Deno.test("breaker params: the same pip, cost and stop floor as before, whatever the style settings", () => {
+  const off = config(true);
+  for (const pair of ["EUR/USD", "GBP/USD", "USD/JPY", "CHF/JPY", "NZD/CAD", "NZD/CHF"]) {
+    const v3 = resolveShadowParams(off, pair), b = resolveBreakerParams(off, pair);
+    assert(v3.ok && b.ok, pair);
+    assertEquals([b.params.pip, b.params.costPips, b.params.minSlPips], [v3.params.pip, v3.params.costPips, v3.params.minSlPips], pair);
+    for (const tweak of [legacy, dayTrader]) {
+      const c = config(true); tweak(c);
+      const r = resolveBreakerParams(c, pair);
+      assert(r.ok, `${pair} must not be refused`);
+      assertEquals(r.params, b.params, pair);
+    }
+  }
+  assertEquals(resolveBreakerParams(off, "AUD/USD"), { ok: false, reason: "pair AUD/USD has no canonical 5m bars" });
+});
+
+for (const [name, tweak] of [["legacy style overrides", legacy], ["the day_trader style", dayTrader]] as const) {
+  Deno.test(`run with ${name}: still records (the V3 shadow refuses this config; the breaker does not need to)`, async () => {
+    const db = seed(true, tweak);
+    db.rows("breaker_shadow_state").push({ user_id: USER, pair: "EUR/USD", seq: 1, as_of: iso(T0 - 20 * 60_000), last_scan_at: iso(T0 - 20 * 60_000), engine_version: "x",
+      state: { last5mT: T0 - M5, zones: [], pos: { C: null, L: null }, known: {} } });
+    const res = await runBreakerShadow(db.client(), NOW);
+    assert(!res.some((r) => r.skipped), JSON.stringify(res.filter((r) => r.skipped)));
+    const kinds = db.rows("breaker_shadow_events").filter((e) => e.pair === "EUR/USD").map((e) => `${e.type}:${e.arm}`);
+    assert(kinds.includes("flipped:-") && kinds.includes("closed:L"), JSON.stringify(kinds));
+    assert(db.rows("breaker_shadow_state").some((x) => x.pair === "EUR/USD" && (x.seq as number) > 1), "state advanced");
+  });
+}
 
 Deno.test("scan backlog is capped per run", () => {
   assert(MAX_SCANS_PER_RUN >= 6 && MAX_SCANS_PER_RUN <= 100);
