@@ -31,6 +31,7 @@ const SEARCH_INDEX: { tab: string; label: string; keywords: string[] }[] = [
   { tab: "strategy", label: "Liquidity Sweeps", keywords: ["liquidity", "sweep", "pool"] },
   { tab: "strategy", label: "Structure Breaks", keywords: ["bos", "choch", "structure", "break"] },
   { tab: "strategy", label: "Displacement Detection", keywords: ["displacement", "candle"] },
+  { tab: "strategy", label: "Ranging-Market Reaction Gate", keywords: ["reaction", "ranging", "gate", "rejection", "blocked"] },
   { tab: "strategy", label: "Breaker Blocks", keywords: ["breaker", "flip", "failed ob"] },
   { tab: "strategy", label: "Unicorn Model", keywords: ["unicorn", "breaker", "fvg overlap"] },
   { tab: "strategy", label: "Session Quality", keywords: ["session", "kill zone", "silver bullet", "macro", "timing", "ict"] },
@@ -1051,6 +1052,7 @@ export function BotConfigModal({ open, onClose, connectionId, connectionName, de
                       <ToggleField label="AMD Phase Detection" description="Accumulation→Manipulation→Distribution phase detection" checked={config.strategy?.useAMD ?? true} onChange={v => updateField('strategy', 'useAMD', v)} />
                       <ToggleField label="FOTSI Currency Strength" description="Currency flow (buying strong vs weak). Blocks trades when TSI exceeds +50 (overbought) or -50 (oversold) — prevents buying exhausted currencies" checked={config.strategy?.useFOTSI ?? true} onChange={v => updateField('strategy', 'useFOTSI', v)} />
                     </div>
+                    <ToggleField label="Ranging-Market Reaction Gate" description="When the entry timeframe is ranging, block a trade unless price reacted at the level: a displacement, reversal candle, liquidity sweep or AMD phase (the Displacement, Liquidity Sweeps and AMD toggles above feed it; reversal candles are always checked). Off: the gate only records when it would have blocked — trades are no longer stopped by it." checked={config.simplification?.reactionGateMode !== "log"} onChange={v => updateField('simplification', 'reactionGateMode', v ? "gate" : "log")} />
                     <ToggleField label="Require HTF Bias Alignment" description="Only trade in the direction of higher timeframe bias" checked={config.strategy?.requireHTFBias ?? true} onChange={v => updateField('strategy', 'requireHTFBias', v)} />
                     <ToggleField label="HTF Bias Hard Veto" description="Block longs unless daily is bullish, shorts unless daily is bearish (no ranging exception)" checked={config.strategy?.htfBiasHardVeto ?? false} onChange={v => updateField('strategy', 'htfBiasHardVeto', v)} />
                     <div className="border-t border-border pt-4 space-y-4">

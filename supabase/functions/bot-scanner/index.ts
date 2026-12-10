@@ -1399,7 +1399,12 @@ export async function runSafetyGates(
   // Legacy fallback preserved for when verdict computation fails.
   if (directionVerdict) {
     if (directionVerdict.shouldBlock) {
-      gates.push({ gateKey: "direction_verdict", passed: false, reason: `Direction BLOCKED: ${directionVerdict.blockReason} (conf: ${directionVerdict.confidence}%, agreement: ${(directionVerdict.agreement * 100).toFixed(0)}%)` });
+      // Say what the owner can do about it (owner request 2026-12-10). With no direction at all there is no side to trade,
+      // so this one has no off switch — the hint says what feeds it instead.
+      const dirHint = directionVerdict.confidence === 0
+        ? " What to do: nothing can switch this off — with no direction the bot has no side (long or short) to trade. It clears when the trend read finds a trend: Bot Config → Strategy → \"Stable Bias Trend\" (and its swing settings), read on the 1H for Scalper style and the daily chart for other styles, plus the 4H CHoCH / 1H BOS lookbacks."
+        : " What to do: this blocks when the direction read is too weak; it has no off switch. It is fed by Bot Config → Strategy → \"Stable Bias Trend\" and the 4H CHoCH / 1H BOS lookbacks.";
+      gates.push({ gateKey: "direction_verdict", passed: false, reason: `Direction BLOCKED: ${directionVerdict.blockReason} (conf: ${directionVerdict.confidence}%, agreement: ${(directionVerdict.agreement * 100).toFixed(0)}%).${dirHint}` });
     } else if (directionVerdict.verdict !== "neutral" && directionVerdict.verdict !== direction) {
       // The verdict disagrees with the direction being traded.
       //
@@ -1564,7 +1569,12 @@ export async function runSafetyGates(
         f.present && reactionFactors.some(rf => f.name?.includes(rf))
       );
       if (!hasReaction) {
-        gates.push({ gateId: "reaction", passed: false, reason: `Reaction Confirmation BLOCKED: Ranging market with no reaction factor (need Displacement, Reversal, Sweep, or AMD)` });
+        // Say what the owner can do about it (owner request 2026-12-10): which of the toggles that produce a reaction are
+        // off, and the switch that turns this gate into record-only.
+        const reactionOff = ([["Displacement Detection", config.useDisplacement === false], ["Liquidity Sweeps", config.enableLiquiditySweep === false], ["AMD Phase Detection", config.useAMD === false]] as [string, boolean][])
+          .filter(([, off]) => off).map(([label]) => label);
+        const reactionHint = ` What to do: ${reactionOff.length ? `turn on ${reactionOff.join(", ")} (Bot Config → Strategy; off now) so a reaction can be seen, or ` : ""}turn off Bot Config → Strategy → "Ranging-Market Reaction Gate" (it then only records).`;
+        gates.push({ gateId: "reaction", passed: false, reason: `Reaction Confirmation BLOCKED: Ranging market with no reaction factor (need Displacement, Reversal, Sweep, or AMD).${reactionHint}` });
       } else {
         const presentReactions = factors
           .filter((f: any) => f.present && reactionFactors.some(rf => f.name?.includes(rf)))
