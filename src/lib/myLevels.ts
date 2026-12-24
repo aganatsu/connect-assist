@@ -24,7 +24,8 @@ export function suggestSwings(bars: Bar[], owner: OwnerSwing[], maxBars = 200): 
   const ownBars = new Set(owner.map((s) => sec(s.barTime)));
   const from = bars[Math.max(0, bars.length - maxBars)].time;
   return labelSwings(st?.swingPoints ?? [])
-    .filter((s) => (SWING_LABELS as readonly string[]).includes(s.label))
+    // The bot suggests HH / HL / LH / LL only; H / L (a potential turn) are the owner's call.
+    .filter((s) => ["HH", "HL", "LH", "LL"].includes(s.label))
     .map((s) => ({ barTime: new Date(sec(s.datetime) * 1000).toISOString(), price: s.price, label: s.label as SwingLabel }))
     .filter((s) => sec(s.barTime) > lastOwn && sec(s.barTime) >= from && !ownBars.has(sec(s.barTime)));
 }

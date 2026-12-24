@@ -18,7 +18,7 @@ describe("suggestSwings", () => {
   it("offers the detector's labelled swings when the owner has marked none", () => {
     const s = suggestSwings(bars, []);
     expect(s.length).toBeGreaterThan(3);
-    for (const x of s) expect(["HH", "HL", "LH", "LL"]).toContain(x.label);
+    for (const x of s) expect(["HH", "HL", "LH", "LL"]).toContain(x.label); // never H / L
   });
   it("only after the owner's last swing, never on an owner-marked candle", () => {
     const all = suggestSwings(bars, []);
@@ -34,18 +34,18 @@ describe("menuFor", () => {
   const bar: Bar = { time: 1_790_003_600, open: 10, high: 12, low: 9, close: 11 };
   it("an empty candle: mark HH/HL/LH/LL, snapped to its high or low", () => {
     const m = menuFor(bar, iso(bar.time), [], []);
-    expect(m.items.map((i) => [i.text, (i as any).price])).toEqual([["HH", 12], ["HL", 9], ["LH", 12], ["LL", 9]]);
+    expect(m.items.map((i) => [i.text, (i as any).price])).toEqual([["HH", 12], ["HL", 9], ["LH", 12], ["LL", 9], ["H", 12], ["L", 9]]);
   });
   it("your swing: change label or delete", () => {
     const m = menuFor(bar, iso(bar.time), [{ id: "s1", symbol: "X", barTime: iso(bar.time), price: 9, label: "HL" }], []);
     expect(m.title).toBe("Your swing: HL");
-    expect(m.items.map((i) => i.text)).toEqual(["Change to HH", "Change to LH", "Change to LL", "✕ Delete"]);
+    expect(m.items.map((i) => i.text)).toEqual(["Change to HH", "Change to LH", "Change to LL", "Change to H", "Change to L", "✕ Delete"]);
     expect(m.items.every((i) => i.kind === "delete" || (i as any).id === "s1")).toBe(true);
   });
   it("a bot suggestion: accept or mark as something else", () => {
     const m = menuFor(bar, iso(bar.time), [], [{ barTime: iso(bar.time), price: 12, label: "LH" }]);
     expect(m.items[0]).toMatchObject({ kind: "accept", label: "LH", price: 12 });
-    expect(m.items.slice(1).map((i) => i.text)).toEqual(["Mark as HH", "Mark as HL", "Mark as LL"]);
+    expect(m.items.slice(1).map((i) => i.text)).toEqual(["Mark as HH", "Mark as HL", "Mark as LL", "Mark as H", "Mark as L"]);
   });
 });
 

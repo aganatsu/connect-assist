@@ -9,7 +9,7 @@ import { useEffect, useMemo, useRef } from "react";
 import { createChart, ColorType, CrosshairMode, LineStyle, type IChartApi, type Time, type SeriesMarker, type CandlestickData } from "lightweight-charts";
 import { SPECS } from "../../supabase/functions/_shared/smcAnalysis.ts";
 import { isFxClosedAt } from "../../supabase/functions/_shared/sessions.ts";
-import { OWNER_LEVEL_COLOR, OWNER_LEVEL_NAME, type OwnerLevel, type OwnerSwing, type SwingLabel } from "../../supabase/functions/_shared/ownerMarks.ts";
+import { isHighLabel as isHigh, OWNER_LEVEL_COLOR, OWNER_LEVEL_NAME, type OwnerLevel, type OwnerSwing, type SwingLabel } from "../../supabase/functions/_shared/ownerMarks.ts";
 import { useTheme } from "@/contexts/ThemeContext";
 import { saveRange, restoreRange, barSpacingSec, type SavedRange } from "@/lib/chartRange";
 
@@ -33,7 +33,6 @@ const GREEN = "#22c55e", RED = "#ef4444", GREY = "#94a3b8";
 const VISIBLE_BARS = 160;
 const toIso = (d: string) => (/[zZ]|[+-]\d\d:?\d\d$/.test(d) ? d : d.replace(" ", "T") + "Z");
 export const toSec = (d: string) => Math.floor(Date.parse(toIso(d)) / 1000);
-const isHigh = (l: SwingLabel) => l === "HH" || l === "LH";
 
 function precisionFor(sym: string): { precision: number; minMove: number } {
   const s = sym.toUpperCase();
@@ -102,7 +101,7 @@ export default function MyLevelsChart({ candles, symbol, swingsEditable, levels,
         zig.setData(own.map((s) => ({ time: s.t as Time, value: s.price })));
       }
       for (const s of own) {
-        const up = s.label === "HH" || s.label === "HL";
+        const up = s.label === "HH" || s.label === "HL" || s.label === "H";
         markers.push({ time: s.t as Time, position: isHigh(s.label) ? "aboveBar" : "belowBar", color: up ? GREEN : RED, shape: "circle", size: 1, text: s.label });
       }
       for (const s of suggestions) {

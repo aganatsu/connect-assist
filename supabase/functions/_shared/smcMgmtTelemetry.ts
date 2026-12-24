@@ -45,6 +45,7 @@ export type FetchReason =
   | "pending_thesis_weekly"
   | "pending_confirmation"
   | "structure_record"   // canonical 1H / 5m structure-bar recorders while the scanner is at its position cap
+  | "owner_structure"    // My Levels: 1H closes checked against the owner's marked structure
   | "untagged";
 
 export interface FetchRecord {

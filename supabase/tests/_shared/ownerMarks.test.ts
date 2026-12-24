@@ -1,6 +1,6 @@
 // My Levels: paste parsing, swing snapping, direction from the owner's 1H swings, structure break.
 import { assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
-import { directionFromSwings, levelRole, parseLevelPaste, snapSwingPrice, structureBroken, type OwnerSwing } from "../../functions/_shared/ownerMarks.ts";
+import { directionFromSwings, labelWarnings, levelRole, parseLevelPaste, snapSwingPrice, structureBreak, structureBroken, type OwnerSwing } from "../../functions/_shared/ownerMarks.ts";
 
 Deno.test("paste: TradingView axis prices with thousands commas, lists, junk", () => {
   assertEquals(parseLevelPaste("3,836.973\n3,761.086\n3,732.140").prices, [3836.973, 3761.086, 3732.14]);
@@ -15,7 +15,7 @@ Deno.test("paste: TradingView axis prices with thousands commas, lists, junk", (
 
 Deno.test("snap: HH/LH sit on the candle high, HL/LL on the low", () => {
   const c = { high: 10, low: 5 };
-  assertEquals([snapSwingPrice(c, "HH"), snapSwingPrice(c, "LH"), snapSwingPrice(c, "HL"), snapSwingPrice(c, "LL")], [10, 10, 5, 5]);
+  assertEquals([snapSwingPrice(c, "HH"), snapSwingPrice(c, "LH"), snapSwingPrice(c, "HL"), snapSwingPrice(c, "LL"), snapSwingPrice(c, "H"), snapSwingPrice(c, "L")], [10, 10, 5, 5, 10, 5]);
 });
 
 const sw = (h: number, label: OwnerSwing["label"], price: number): OwnerSwing => ({ symbol: "XAU/USD", barTime: new Date(Date.UTC(2026, 11, 20, h)).toISOString(), price, label });
@@ -42,4 +42,36 @@ Deno.test("structure break: a 1H close through the last HL (longs) / LH (shorts)
 
 Deno.test("level role is its side of price", () => {
   assertEquals([levelRole(99, 100), levelRole(101, 100)], ["support", "resistance"]);
+});
+
+Deno.test("H / L — the owner's turn sequences (2026-12-24)", () => {
+  // Downtrend → turn → new uptrend
+  assertEquals(directionFromSwings([sw(1, "LH", 120), sw(2, "LL", 100)]).direction, "short");
+  const turn = directionFromSwings([sw(1, "LH", 120), sw(2, "LL", 100), sw(3, "H", 125)]);
+  assertEquals([turn.direction, turn.reason], [null, "H + LL → mixed, no trade (downtrend in doubt — waiting for your HL)"]);
+  const newUp = directionFromSwings([sw(1, "LH", 120), sw(2, "LL", 100), sw(3, "H", 125), sw(4, "HL", 108)]);
+  assertEquals([newUp.direction, newUp.invalidation, newUp.reason], ["long", 108, "H + HL → longs only"]);
+  assertEquals(directionFromSwings([sw(3, "H", 125), sw(4, "HL", 108), sw(5, "HH", 130), sw(6, "HL", 115)]).direction, "long");
+  // Top: uptrend → L → LH
+  assertEquals(directionFromSwings([sw(1, "HH", 130), sw(2, "HL", 115), sw(3, "L", 105)]).reason, "HH + L → mixed, no trade (uptrend in doubt — waiting for your LH)");
+  const newDn = directionFromSwings([sw(1, "HH", 130), sw(2, "HL", 115), sw(3, "L", 105), sw(4, "LH", 122)]);
+  assertEquals([newDn.direction, newDn.invalidation], ["short", 122]);
+});
+
+Deno.test("structureBreak: first closed 1H candle after the latest swing that closes through", () => {
+  const d = directionFromSwings([sw(1, "LH", 112), sw(2, "LL", 95)]);
+  const t = (h: number) => Date.UTC(2026, 11, 20, h);
+  assertEquals(structureBreak(d, [{ time: t(1), close: 120 }, { time: t(3), close: 111 }, { time: t(4), close: 112.5 }, { time: t(5), close: 113 }]), { time: t(4), close: 112.5 });
+  assertEquals(structureBreak(d, [{ time: t(3), close: 111 }]), null, "no close through");
+  assertEquals(structureBreak(d, [{ time: t(1), close: 130 }]), null, "closes before the latest swing don't count");
+  assertEquals(structureBreak(directionFromSwings([sw(1, "HH", 1), sw(2, "LL", 0.5)]), [{ time: t(5), close: 9 }]), null, "no direction → nothing to break");
+});
+
+Deno.test("labelWarnings: labels that contradict the prices", () => {
+  // the owner's first XAU marks: an HH that was really below the previous high
+  const w = labelWarnings([sw(1, "LH", 3712), sw(2, "LL", 3610), sw(3, "HH", 3688)]);
+  assertEquals(w, ["Your HH at 3688 is not above your previous high 3712 — should it be LH?"]);
+  assertEquals(labelWarnings([sw(1, "HH", 10), sw(2, "HH", 12)]), ["Two swing highs in a row (HH 10 then HH 12) — is a low missing between them?"]);
+  assertEquals(labelWarnings([sw(1, "HL", 10), sw(2, "LH", 20), sw(3, "LL", 12)]), ["Your LL at 12 is above your previous low 10 — should it be HL?"]);
+  assertEquals(labelWarnings([sw(1, "LH", 20), sw(2, "LL", 10), sw(3, "H", 18), sw(4, "HL", 12)]), [], "H / L are not price-checked; HL 12 > LL 10 is fine");
 });
