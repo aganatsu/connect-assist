@@ -4951,6 +4951,61 @@ export async function runScanForUser(supabase: any, userId: string, opts?: { isM
     };
   }
 
+  // ── My Levels step 2 (owner request 2026-12-24): read the owner's own 1H structure ─────────────────────────────────────
+  // For EVERY pair the owner has marked swings on (scanned or not): direction from their swings (_shared/ownerMarks.ts —
+  // HH+HL longs, LH+LL shorts, H/L start a new side) and whether a CLOSED 1H candle has since closed through their last
+  // HL / LH. A break is sent to Telegram ONCE per structure (kv_cache remembers it). Nothing trades from this yet; it is
+  // recorded in the scan meta (ownerStructure). Fail-open: its own try/catch, never affects the scan.
+  // Runs HERE — before the prop-firm lock and the max-positions early exit — so it runs on EVERY full scan
+  // (2026-12-24: at the position cap the scan returned before the old spot and no alert could ever fire).
+  const ownerStructureChecks: any[] = [];
+  try {
+    const { data: omRows, error: omErr } = await supabase.from("owner_chart_marks")
+      .select("symbol,label,price,bar_time").eq("user_id", userId).eq("kind", "swing");
+    if (omErr) throw new Error(omErr.message);
+    const omBySym = new Map<string, OwnerSwing[]>();
+    for (const r of (omRows ?? []) as any[]) {
+      const l = omBySym.get(r.symbol) ?? [];
+      l.push({ symbol: r.symbol, barTime: new Date(r.bar_time).toISOString(), price: Number(r.price), label: r.label });
+      omBySym.set(r.symbol, l);
+    }
+    for (const [sym, swings] of omBySym) {
+      const od = ownerDirection(swings);
+      const check: any = { symbol: sym, direction: od.direction, reason: od.reason, invalidation: od.invalidation, swings: swings.length, brokeAt: null };
+      ownerStructureChecks.push(check);
+      if (od.invalidation == null || !SUPPORTED_SYMBOLS[sym]) continue;
+      const h1 = closedBars(await cachedFetch(sym, "1h", "5d", "owner_structure"), "1h", Date.now());
+      const brk = ownerStructureBreak(od, h1.map((c: any) => ({ time: Date.parse(c.datetime), close: c.close })));
+      if (!brk) continue;
+      check.brokeAt = new Date(brk.time).toISOString(); check.breakClose = brk.close;
+      const alertKey = `owner_structure_alert:${userId}:${sym}`;
+      const alertVal = JSON.stringify({ invalidation: od.invalidation, direction: od.direction, brokeAt: check.brokeAt });
+      const { data: prevAlert } = await supabase.from("kv_cache").select("value").eq("key", alertKey).maybeSingle();
+      if (prevAlert?.value === alertVal) { check.alerted = "already"; continue; }
+      const side = od.direction === "long" ? "below your last HL" : "above your last LH";
+      console.log(`[owner-structure] ${sym}: structure broke — 1H close ${brk.close} ${side} ${od.invalidation} at ${check.brokeAt}`);
+      if (telegramChatIds.length > 0 && shouldNotify("owner_structure")) {
+        const msg = `🔔 <b>Your structure broke — ${sym}</b>\n\nA 1H candle (${check.brokeAt.slice(5, 16).replace("T", " ")} UTC) closed at ${brk.close} — ${side} ${od.invalidation}.\nYour swings said <b>${od.direction === "long" ? "LONGS" : "SHORTS"} only</b> (${od.reason}).\n\nOpen Chart → My Levels to redraw.`;
+        await Promise.all(telegramChatIds.map(async (chatId: string) => {
+          try {
+            await fetch(`${Deno.env.get("SUPABASE_URL")}/functions/v1/telegram-notify`, {
+              method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")}` },
+              body: JSON.stringify({ chat_id: chatId, message: msg }),
+            });
+          } catch (e: any) { console.warn(`Telegram notify failed [${chatId}]:`, e?.message); }
+        }));
+      }
+      const { error: kvErr } = await supabase.from("kv_cache").upsert({
+        key: alertKey, value: alertVal, expires_at: new Date(Date.now() + 30 * 86_400_000).toISOString(), updated_at: new Date().toISOString(),
+      }, { onConflict: "key" });
+      check.alerted = kvErr ? `sent; remember failed: ${kvErr.message}` : "sent";
+    }
+  } catch (e: any) {
+    console.warn(`[owner-structure] check failed (non-fatal): ${e?.message ?? e}`);
+    ownerStructureChecks.push({ error: String(e?.message ?? e) });
+  }
+
+
   // ═══════════════════════════════════════════════════════════════════════════
   // ── PROP FIRM COMPLIANCE GATE (Gate 0) ──
   // If entries are not allowed: skips the entire scan loop (no new placement).
@@ -5010,6 +5065,7 @@ export async function runScanForUser(supabase: any, userId: string, opts?: { isM
       max_open_positions: maxOpen,
       management_actions: managementActions?.filter((a: any) => a.action !== "none").length || 0,
       scan_details: [],
+      ownerStructure: ownerStructureChecks,
     };
     await supabase.from("scan_history").insert({ user_id: userId, bot_id: BOT_ID, payload: summaryPayload });
     // Structure-bar recorders keep running while full (owner approval 2026-10-26): the per-pair loop that normally feeds them is
@@ -9594,58 +9650,6 @@ export async function runScanForUser(supabase: any, userId: string, opts?: { isM
     }
 
     scanDetails.push(detail);
-  }
-
-  // ── My Levels step 2 (owner request 2026-12-24): read the owner's own 1H structure ─────────────────────────────────────
-  // For EVERY pair the owner has marked swings on (scanned or not): direction from their swings (_shared/ownerMarks.ts —
-  // HH+HL longs, LH+LL shorts, H/L start a new side) and whether a CLOSED 1H candle has since closed through their last
-  // HL / LH. A break is sent to Telegram ONCE per structure (kv_cache remembers it). Nothing trades from this yet; it is
-  // recorded in the scan meta (ownerStructure). Fail-open: its own try/catch, never affects the scan.
-  const ownerStructureChecks: any[] = [];
-  try {
-    const { data: omRows, error: omErr } = await supabase.from("owner_chart_marks")
-      .select("symbol,label,price,bar_time").eq("user_id", userId).eq("kind", "swing");
-    if (omErr) throw new Error(omErr.message);
-    const omBySym = new Map<string, OwnerSwing[]>();
-    for (const r of (omRows ?? []) as any[]) {
-      const l = omBySym.get(r.symbol) ?? [];
-      l.push({ symbol: r.symbol, barTime: new Date(r.bar_time).toISOString(), price: Number(r.price), label: r.label });
-      omBySym.set(r.symbol, l);
-    }
-    for (const [sym, swings] of omBySym) {
-      const od = ownerDirection(swings);
-      const check: any = { symbol: sym, direction: od.direction, reason: od.reason, invalidation: od.invalidation, swings: swings.length, brokeAt: null };
-      ownerStructureChecks.push(check);
-      if (od.invalidation == null || !SUPPORTED_SYMBOLS[sym]) continue;
-      const h1 = closedBars(await cachedFetch(sym, "1h", "5d", "owner_structure"), "1h", Date.now());
-      const brk = ownerStructureBreak(od, h1.map((c: any) => ({ time: Date.parse(c.datetime), close: c.close })));
-      if (!brk) continue;
-      check.brokeAt = new Date(brk.time).toISOString(); check.breakClose = brk.close;
-      const alertKey = `owner_structure_alert:${userId}:${sym}`;
-      const alertVal = JSON.stringify({ invalidation: od.invalidation, direction: od.direction, brokeAt: check.brokeAt });
-      const { data: prevAlert } = await supabase.from("kv_cache").select("value").eq("key", alertKey).maybeSingle();
-      if (prevAlert?.value === alertVal) { check.alerted = "already"; continue; }
-      const side = od.direction === "long" ? "below your last HL" : "above your last LH";
-      console.log(`[owner-structure] ${sym}: structure broke — 1H close ${brk.close} ${side} ${od.invalidation} at ${check.brokeAt}`);
-      if (telegramChatIds.length > 0 && shouldNotify("owner_structure")) {
-        const msg = `🔔 <b>Your structure broke — ${sym}</b>\n\nA 1H candle (${check.brokeAt.slice(5, 16).replace("T", " ")} UTC) closed at ${brk.close} — ${side} ${od.invalidation}.\nYour swings said <b>${od.direction === "long" ? "LONGS" : "SHORTS"} only</b> (${od.reason}).\n\nOpen Chart → My Levels to redraw.`;
-        await Promise.all(telegramChatIds.map(async (chatId: string) => {
-          try {
-            await fetch(`${Deno.env.get("SUPABASE_URL")}/functions/v1/telegram-notify`, {
-              method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")}` },
-              body: JSON.stringify({ chat_id: chatId, message: msg }),
-            });
-          } catch (e: any) { console.warn(`Telegram notify failed [${chatId}]:`, e?.message); }
-        }));
-      }
-      const { error: kvErr } = await supabase.from("kv_cache").upsert({
-        key: alertKey, value: alertVal, expires_at: new Date(Date.now() + 30 * 86_400_000).toISOString(), updated_at: new Date().toISOString(),
-      }, { onConflict: "key" });
-      check.alerted = kvErr ? `sent; remember failed: ${kvErr.message}` : "sent";
-    }
-  } catch (e: any) {
-    console.warn(`[owner-structure] check failed (non-fatal): ${e?.message ?? e}`);
-    ownerStructureChecks.push({ error: String(e?.message ?? e) });
   }
 
   // ── OBSERVABILITY: persist the per-symbol decision inputs ────────────────

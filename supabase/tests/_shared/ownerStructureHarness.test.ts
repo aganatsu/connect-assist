@@ -20,18 +20,19 @@ const iso = (min: number) => new Date(BASE + min * 60_000).toISOString();
 const swing = (label: string, price: number, minAgo: number, symbol = "EUR/USD"): Row =>
   ({ id: crypto.randomUUID(), user_id: U, symbol, kind: "swing", timeframe: "1h", price, label, bar_time: iso(-minAgo), status: "active" });
 
-function seed(marks: Row[], kv: Row[] = []): FakeDb {
+function seed(marks: Row[], kv: Row[] = [], positions: Row[] = []): FakeDb {
   return new FakeDb({
     bot_configs: [{ id: "cfg1", user_id: U, connection_id: null, config_json: fx.config_json, config_version: fx.config_version }],
     paper_accounts: [{ user_id: U, bot_id: "smc", balance: "100000", is_paused: false, entries_locked: false, execution_mode: "paper", scan_count: 0, signal_count: 0, rejected_count: 0 }],
     user_settings: [{ user_id: U, preferences_json: { telegramChatIds: ["chat-1"] } }],
     owner_chart_marks: marks,
     kv_cache: kv,
+    paper_positions: positions,
   });
 }
 interface Run { db: FakeDb; calls: CallRecord[]; meta: any }
-async function run(marks: Row[], kv: Row[] = []): Promise<Run> {
-  const db = seed(marks, kv), calls: CallRecord[] = [];
+async function run(marks: Row[], kv: Row[] = [], positions: Row[] = []): Promise<Run> {
+  const db = seed(marks, kv, positions), calls: CallRecord[] = [];
   await withEnv(ENV, () => withFakeClock(BASE, () => withStubbedNetwork(db, calls, BASE, priceOf, () => runScanForUser(db.client(), U, { isManualScan: true }))));
   const log = db.rows("scan_logs").at(-1) as any;
   const details = typeof log?.details_json === "string" ? JSON.parse(log.details_json) : log?.details_json;
@@ -75,4 +76,17 @@ Deno.test("an intact structure sends nothing", async () => {
   const c = ok.meta.ownerStructure.find((x: any) => x.symbol === "EUR/USD");
   assertEquals([c.direction, c.brokeAt], ["short", null]);
   assertEquals(telegramCalls(ok).length, telegramCalls(NONE).length);
+});
+
+Deno.test("at the position cap (full scan exits early) the structure check still runs and alerts", async () => {
+  // 10 open positions — above any cap — so the scan stops at "MAX POSITIONS REACHED" (2026-12-24 live state).
+  const full = Array.from({ length: 10 }, (_, i) => ({ id: `p${i}`, position_id: `pos${i}`, user_id: U, bot_id: "smc", symbol: "GBP/USD", direction: "long",
+    entry_price: 1.29, current_price: 1.3, stop_loss: 1.28, take_profit: 1.33, size: 0.1, position_status: "open", open_time: iso(-600), signal_reason: "{}" }));
+  const r = await run(BROKEN, [], full);
+  const hist = r.db.rows("scan_history").map((x: any) => x.payload).find((p: any) => p?.mode === "management_only");
+  assert(hist, `scan stopped at the cap: ${JSON.stringify(r.db.rows("scan_history").map((x: any) => x.payload?.mode))}`);
+  const c = hist.ownerStructure.find((x: any) => x.symbol === "EUR/USD");
+  assertEquals([c.direction, c.alerted], ["short", "sent"]);
+  assert(r.db.rows("kv_cache").some((k: any) => k.key === `owner_structure_alert:${U}:EUR/USD`));
+  assert(telegramCalls(r).length >= 1, "the structure alert went out while full");
 });
