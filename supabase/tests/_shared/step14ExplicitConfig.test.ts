@@ -178,8 +178,9 @@ Deno.test("every risk-percent use reads the single owner", () => {
   // 5 + 2 in the Candidate C shadow's copy of the Route 2 sizing and frozen decision + 2 in V3 ON's sizing and frozen decision
   // + 2 in Scalper15's (the same two, same owner)
   // + 1 in the market-entry attribution's fill section (2026-11-11, same owner)
-  // + 2 in Breaker Live's sizing and frozen decision (2026-12-09, same owner).
-  assertEquals((scanner.match(/riskPercent: pairRiskPercent/g) ?? []).length, 14);
+  // + 2 in Breaker Live's sizing and frozen decision (2026-12-09, same owner)
+  // + 2 in My Levels Live's sizing and frozen decision (2026-12-24, same owner).
+  assertEquals((scanner.match(/riskPercent: pairRiskPercent/g) ?? []).length, 16);
 });
 
 Deno.test("Gate 14 pause comes from config; ICT risk is still gated by its own flag", () => {
