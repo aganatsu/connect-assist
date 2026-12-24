@@ -13,7 +13,7 @@ import { MyLevelsPanel } from "@/components/MyLevelsPanel";
 import { chartBars } from "@/components/MyLevelsChart";
 import { suggestSwings } from "@/lib/myLevels";
 import { useOwnerMarks } from "@/lib/ownerMarksApi";
-import { directionFromSwings, structureBreak } from "../../supabase/functions/_shared/ownerMarks.ts";
+import { ownerTradeState } from "../../supabase/functions/_shared/ownerMarks.ts";
 import type { OverlayLayer as SMCOverlayLayer } from "@/components/SMCChart";
 import { ChartOverlayHUD, DEFAULT_VISIBILITY, type OverlayLayer, type OverlayVisibility } from "@/components/ChartOverlayHUD";
 import { ChartContextPanel } from "@/components/ChartContextPanel";
@@ -131,12 +131,15 @@ export default function Chart() {
       ? suggestSwings(chartBars(candles as any[], selectedSymbol), ownerMarksQ.data.swings) : []),
     [viewMode, hideSuggestions, selectedTimeframe, candles, selectedSymbol, ownerMarksQ.data],
   );
-  // Has a CLOSED 1H candle broken the owner's structure? (1H view only — same rule as the scanner's alert.)
-  const myLevelsBreak = useMemo(() => {
-    if (viewMode !== 'levels' || selectedTimeframe !== '1h' || !candles?.length || !ownerMarksQ.data) return null;
+  // The side the bot trades from the owner's swings — same rule as the scanner (ownerTradeState). A CLOSED 1H candle beyond the
+  // last LH / HL flips it; the 1H candles are only on hand in the 1H view, so elsewhere the panel reads the swings alone.
+  const myLevelsState = useMemo(() => {
+    if (viewMode !== 'levels' || !ownerMarksQ.data) return null;
     const now = Date.now();
-    const closed = chartBars(candles as any[], selectedSymbol).filter(b => b.time * 1000 + 3_600_000 <= now).map(b => ({ time: b.time * 1000, close: b.close }));
-    return structureBreak(directionFromSwings(ownerMarksQ.data.swings), closed);
+    const closed = selectedTimeframe === '1h' && candles?.length
+      ? chartBars(candles as any[], selectedSymbol).filter(b => b.time * 1000 + 3_600_000 <= now).map(b => ({ time: b.time * 1000, high: b.high, low: b.low, close: b.close }))
+      : [];
+    return { ...ownerTradeState(ownerMarksQ.data.swings, closed), checkedCandles: closed.length > 0 };
   }, [viewMode, selectedTimeframe, candles, selectedSymbol, ownerMarksQ.data]);
 
   const { data: dailyCandles } = useQuery({
@@ -417,7 +420,7 @@ export default function Chart() {
   const myLevelsPanel = (
     <MyLevelsPanel symbol={selectedSymbol} marks={ownerMarksQ.data} lastPrice={quote?.price ?? (candles?.length ? (candles as any[])[candles.length - 1].close : null)}
       suggestions={myLevelsSuggestions} is1h={selectedTimeframe === '1h'} onTimeframe1h={() => setSelectedTimeframe('1h')}
-      hideSuggestions={hideSuggestions} onHideSuggestions={setHideSuggestions} broke={myLevelsBreak}
+      hideSuggestions={hideSuggestions} onHideSuggestions={setHideSuggestions} state={myLevelsState}
       loading={ownerMarksQ.isLoading} error={ownerMarksQ.error ? String((ownerMarksQ.error as any)?.message ?? ownerMarksQ.error) : null} />
   );
 

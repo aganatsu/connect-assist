@@ -135,3 +135,119 @@ export function labelWarnings(swings: OwnerSwing[], fmt: (p: number) => string =
   }
   return out;
 }
+
+// ══ Step 3 — trading the owner's lines (owner rules 2026-12-24) ══════════════════════════════════════════════════════════
+//   1. Direction comes from the owner's HH / HL / LH / LL only. H and L mark swings inside a range: drawn, never used for
+//      direction.
+//   2. A CLOSED 1H candle beyond the invalidation (last LH in a downtrend, last HL in an uptrend) FLIPS the side — the
+//      broken line becomes the retest. The flip holds until a 1H close back beyond the start of the move, or until newer
+//      swings give a clear direction of their own.
+//   3. After a stop-out the bot takes no more trades that way until: the direction changes, the owner marks a new swing
+//      after the stop, or a 1H candle closes beyond the leg's extreme (the owner's last swing low for shorts — "until the
+//      LL breaks" — or any lower low since; mirror for longs).
+
+export interface Bar1h { time: number; high: number; low: number; close: number }  // time = the candle's OPEN, ms
+export interface OwnerFlip { at: number; from: "long" | "short"; to: "long" | "short"; close: number; level: number }
+export interface OwnerTradeState {
+  direction: "long" | "short" | null;
+  reason: string;
+  /** The 1H close that ends this side: last HL / LH from the swings, or the start of the move after a flip. */
+  invalidation: number | null;
+  /** When the current side began (ms): the swing that completed it, or the flip candle. */
+  since: number | null;
+  /** The latest flip that set the side, if any. */
+  flip: OwnerFlip | null;
+}
+
+const isStructural = (w: OwnerSwing) => w.label !== "H" && w.label !== "L";
+const fmtUtc = (ms: number) => new Date(ms).toISOString().slice(5, 16).replace("T", " ");
+
+/** Rules 1–2: the side the bot trades now, from the owner's swings and the CLOSED 1H candles (oldest first). */
+export function ownerTradeState(swings: OwnerSwing[], closed1h: Bar1h[]): OwnerTradeState {
+  const structural = [...swings].filter(isStructural).sort((a, b) => Date.parse(a.barTime) - Date.parse(b.barTime));
+  // The newest set of swings that gives a clear side (later swings may be mixed while price works out a flip).
+  let base: OwnerDirection | null = null, baseEnd = 0;
+  for (let k = structural.length; k >= 2; k--) {
+    const d = directionFromSwings(structural.slice(0, k));
+    if (d.direction) { base = d; baseEnd = k; break; }
+  }
+  if (!base) {
+    const d = directionFromSwings(structural);
+    const hl = swings.length > structural.length ? " (H / L are range swings and don't set direction)" : "";
+    return { direction: null, reason: d.reason + hl, invalidation: null, since: null, flip: null };
+  }
+  const bars = [...closed1h].sort((a, b) => a.time - b.time);
+  let dir = base.direction!, inval = base.invalidation!, reason = base.reason;
+  let since = Date.parse(structural[baseEnd - 1].barTime);
+  let refT = Date.parse((dir === "short" ? base.lastHigh! : base.lastLow!).barTime);  // where the move that would flip starts
+  let flip: OwnerFlip | null = null;
+  for (let guard = 0; guard < 20; guard++) {
+    const brk = bars.find((b) => b.time > since && (dir === "long" ? b.close < inval : b.close > inval));
+    if (!brk) break;
+    const seg = bars.filter((b) => b.time >= refT && b.time <= brk.time);
+    const to: "long" | "short" = dir === "short" ? "long" : "short";
+    const level = to === "long" ? Math.min(...seg.map((b) => b.low)) : Math.max(...seg.map((b) => b.high));
+    flip = { at: brk.time, from: dir, to, close: brk.close, level };
+    const what = flip.from === "short" ? (guard === 0 ? "your LH" : "the flip level") : (guard === 0 ? "your HL" : "the flip level");
+    reason = `1H close ${brk.close} ${to === "long" ? "above" : "below"} ${what} ${inval} (${fmtUtc(brk.time)} UTC) → ${to === "long" ? "longs" : "shorts"}; flips back on a 1H close ${to === "long" ? "below" : "above"} ${level}`;
+    dir = to; inval = level; since = brk.time; refT = brk.time;
+  }
+  return { direction: dir, reason, invalidation: inval, since, flip };
+}
+
+export interface OwnerClosedTrade { direction: "long" | "short"; closedAt: number; stoppedOut: boolean }
+export interface OwnerLock { locked: boolean; reason: string; stoppedAt: number | null; level: number | null }
+
+/** Rule 3: is the current side locked by a recent stop-out? `trades` = the bot's closed My Levels trades on the pair. */
+export function ownerLock(state: OwnerTradeState, swings: OwnerSwing[], closed1h: Bar1h[], trades: OwnerClosedTrade[]): OwnerLock {
+  const none = (reason: string): OwnerLock => ({ locked: false, reason, stoppedAt: null, level: null });
+  if (!state.direction) return none("no side");
+  const last = [...trades].filter((t) => t.direction === state.direction).sort((a, b) => b.closedAt - a.closedAt)[0];
+  if (!last || !last.stoppedOut) return none("no stop-out since the last trade");
+  const t = last.closedAt;
+  const structural = swings.filter(isStructural);
+  const fresh = structural.find((w) => Date.parse(w.barTime) > t);
+  if (fresh) return none(`new swing ${fresh.label} ${fresh.price} marked after the stop-out`);
+  if (state.flip && state.flip.at > t) return none("the side flipped since the stop-out");
+  if (state.since != null && state.since > t) return none("direction changed since the stop-out");
+  const short = state.direction === "short";
+  // The leg's extreme: the owner's last swing LOW before the stop for shorts ("until the LL breaks"), or any lower low
+  // printed after it; mirror for longs (last swing HIGH). No such swing → the 24 hours before the stop.
+  const anchor = structural.filter((w) => isHighLabel(w.label) !== short && Date.parse(w.barTime) <= t)
+    .sort((a, b) => Date.parse(b.barTime) - Date.parse(a.barTime))[0];
+  const from = anchor ? Date.parse(anchor.barTime) : t - 24 * 3_600_000;
+  const leg = closed1h.filter((b) => b.time >= from && b.time <= t);
+  const pts = [...leg.map((b) => (short ? b.low : b.high)), ...(anchor ? [anchor.price] : [])];
+  if (!pts.length) return none("no 1H candles for the leg");
+  const level = short ? Math.min(...pts) : Math.max(...pts);
+  const brk = closed1h.find((b) => b.time + 3_600_000 > t && (short ? b.close < level : b.close > level));
+  if (brk) return none(`1H close ${brk.close} ${short ? "below" : "above"} the leg's ${short ? "low" : "high"} ${level} after the stop-out`);
+  return {
+    locked: true, stoppedAt: t, level,
+    reason: `stopped out ${fmtUtc(t)} UTC → no more ${short ? "shorts" : "longs"} until a 1H close ${short ? "below" : "above"} ${level}, a new swing you mark, or the side flips`,
+  };
+}
+
+export interface OwnerLevelLike { timeframe: LevelTf; price: number }
+/** The line to trade: the nearest one on the trade side of price (above for shorts, below for longs). */
+export function ownerEntryLine<T extends OwnerLevelLike>(levels: T[], direction: "long" | "short", lastPrice: number): T | null {
+  const side = levels.filter((l) => (direction === "short" ? l.price > lastPrice : l.price < lastPrice));
+  side.sort((a, b) => Math.abs(a.price - lastPrice) - Math.abs(b.price - lastPrice));
+  return side[0] ?? null;
+}
+
+/** Stop beyond the line plus room, at least the pair's minimum stop from `entry`. */
+export function ownerStop(direction: "long" | "short", line: number, entry: number, room: number, minStop: number): number {
+  return direction === "short" ? Math.max(line + room, entry + minStop) : Math.min(line - room, entry - minStop);
+}
+
+/** Target: the next DAILY line at least 1.5R away, else the next line at least 1.5R away, else 2R. */
+export function ownerTarget(levels: OwnerLevelLike[], direction: "long" | "short", entry: number, stop: number): { target: number; why: string } {
+  const risk = Math.abs(entry - stop), short = direction === "short";
+  const ahead = levels.filter((l) => (short ? l.price < entry : l.price > entry) && Math.abs(l.price - entry) >= 1.5 * risk - 1e-12)
+    .sort((a, b) => Math.abs(a.price - entry) - Math.abs(b.price - entry));
+  const daily = ahead.find((l) => l.timeframe === "1d");
+  if (daily) return { target: daily.price, why: `next daily line ${daily.price}` };
+  if (ahead[0]) return { target: ahead[0].price, why: `next ${OWNER_LEVEL_NAME[ahead[0].timeframe]} line ${ahead[0].price}` };
+  return { target: short ? entry - 2 * risk : entry + 2 * risk, why: "2R (no line 1.5R away)" };
+}

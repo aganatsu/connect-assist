@@ -1,9 +1,9 @@
 /**
- * My Levels — side panel: what the owner's swings say, paste daily / 4H lines from TradingView, and the lists.
- * Step 1 (2026-12-24): saved and drawn only — the bot does not trade from these yet.
+ * My Levels — side panel: the side the bot trades from the owner's swings, paste daily / 4H lines from TradingView, and the lists.
+ * Step 3 (2026-12-24): with Bot Config → My Levels Live on, the bot trades these lines (supabase/functions/_shared/myLevelsLive.ts).
  */
 import { useState } from "react";
-import { directionFromSwings, labelWarnings, levelRole, OWNER_LEVEL_COLOR, OWNER_LEVEL_NAME, parseLevelPaste, type LevelTf } from "../../supabase/functions/_shared/ownerMarks.ts";
+import { labelWarnings, levelRole, OWNER_LEVEL_COLOR, OWNER_LEVEL_NAME, parseLevelPaste, type LevelTf, type OwnerTradeState } from "../../supabase/functions/_shared/ownerMarks.ts";
 import { useOwnerMarkActions, type OwnerMarks } from "@/lib/ownerMarksApi";
 import type { SuggestedSwing } from "@/lib/myLevels";
 import { formatPrice } from "@/lib/formatTime";
@@ -12,8 +12,8 @@ interface Props {
   symbol: string; marks: OwnerMarks | undefined; lastPrice: number | null; suggestions: SuggestedSwing[]; onTimeframe1h: () => void; is1h: boolean;
   loading?: boolean; error?: string | null;
   hideSuggestions: boolean; onHideSuggestions: (v: boolean) => void;
-  /** The 1H close that broke the owner's structure (1H view only), if any. */
-  broke?: { time: number; close: number } | null;
+  /** The side the bot trades (ownerTradeState); `checkedCandles` = flips were checked against the 1H candles (1H view). */
+  state?: (OwnerTradeState & { checkedCandles: boolean }) | null;
 }
 
 const fmtT = (iso: string) => new Date(iso).toISOString().slice(5, 16).replace("T", " ");
@@ -46,17 +46,17 @@ function PasteBox({ tf, symbol, existing }: { tf: LevelTf; symbol: string; exist
   );
 }
 
-export function MyLevelsPanel({ symbol, marks, lastPrice, suggestions, onTimeframe1h, is1h, loading, error, hideSuggestions, onHideSuggestions, broke }: Props) {
+export function MyLevelsPanel({ symbol, marks, lastPrice, suggestions, onTimeframe1h, is1h, loading, error, hideSuggestions, onHideSuggestions, state }: Props) {
   const act = useOwnerMarkActions(symbol);
   const levels = marks?.levels ?? [], swings = marks?.swings ?? [];
-  const dir = directionFromSwings(swings);
+  const dir = state ?? { direction: null, reason: "Loading…", invalidation: null, since: null, flip: null, checkedCandles: false };
   const dirColor = dir.direction === "long" ? "text-green-500" : dir.direction === "short" ? "text-red-500" : "text-muted-foreground";
   const warnings = labelWarnings(swings, (p) => formatPrice(p, symbol));
 
   return (
     <div className="flex-1 overflow-y-auto p-3 space-y-4 text-xs">
       <div className="text-[10px] text-muted-foreground bg-secondary/50 rounded px-2 py-1.5">
-        The bot reads your swings for direction and messages you on Telegram when your structure breaks. It doesn't trade from your lines yet.
+        Your HH / HL / LH / LL set the side; a 1H close beyond your last LH / HL flips it (Telegram tells you). With <b>My Levels Live</b> on in Bot Config, the bot trades your lines: touch → 5-minute reversal → enter, stop beyond the line, target the next daily line — you adjust stop and target on the position. Off = it only reads and alerts.
       </div>
       {error && <div className="text-destructive text-[11px]">Couldn't load your marks: {error}</div>}
 
@@ -67,15 +67,18 @@ export function MyLevelsPanel({ symbol, marks, lastPrice, suggestions, onTimefra
           {dir.direction === "long" ? "LONGS only" : dir.direction === "short" ? "SHORTS only" : "No trade"}
           <span className="text-xs font-normal text-muted-foreground"> · {dir.reason}</span>
         </div>
-        {dir.invalidation != null && !broke && (
+        {dir.invalidation != null && dir.direction && (
           <div className="text-[11px] text-muted-foreground">
-            Breaks if a 1H candle closes {dir.direction === "long" ? "below" : "above"} <b>{formatPrice(dir.invalidation, symbol)}</b> (your last {dir.direction === "long" ? "HL" : "LH"})
+            Flips to {dir.direction === "long" ? "SHORTS" : "LONGS"} if a 1H candle closes {dir.direction === "long" ? "below" : "above"} <b>{formatPrice(dir.invalidation, symbol)}</b>{dir.flip ? " (where the move started)" : ` (your last ${dir.direction === "long" ? "HL" : "LH"})`}
           </div>
         )}
-        {broke && dir.invalidation != null && (
-          <div className="text-[11px] text-destructive font-semibold bg-destructive/10 border border-destructive/30 rounded px-2 py-1">
-            ⚠ Structure broke: the {new Date(broke.time).toISOString().slice(5, 16).replace("T", " ")} UTC 1H candle closed {dir.direction === "long" ? "below" : "above"} {formatPrice(dir.invalidation, symbol)} at {formatPrice(broke.close, symbol)}. Redraw your swings.
+        {dir.flip && (
+          <div className="text-[11px] text-amber-500 font-semibold bg-amber-500/10 border border-amber-500/30 rounded px-2 py-1">
+            🔁 Flipped to {dir.flip.to === "long" ? "LONGS" : "SHORTS"}: the {new Date(dir.flip.at).toISOString().slice(5, 16).replace("T", " ")} UTC 1H candle closed at {formatPrice(dir.flip.close, symbol)}. Mark your new swings when you're ready.
           </div>
+        )}
+        {!dir.checkedCandles && swings.length > 0 && (
+          <div className="text-[10px] text-muted-foreground">Switch to 1H to check for flips against the candles (the bot always checks).</div>
         )}
         {warnings.length > 0 && (
           <div className="space-y-0.5">
@@ -101,7 +104,7 @@ export function MyLevelsPanel({ symbol, marks, lastPrice, suggestions, onTimefra
           </button>
         )}
         {swings.length === 0 && <div className="text-[11px] text-muted-foreground">None yet — on the 1H, click a candle (or a grey “?” suggestion) to mark a swing.</div>}
-        <div className="text-[10px] text-muted-foreground">H = potential first high of a new uptrend: a turn only if it's above your previous high, otherwise it reads as a lower high (retracement). L = the mirror: a turn only if it's below your previous low, otherwise it reads as a higher low.</div>
+        <div className="text-[10px] text-muted-foreground">H / L = swings inside a range: drawn, but they don't set the side. The side comes from your HH / HL / LH / LL, and flips on a 1H close beyond your last LH (or HL).</div>
         <div className="space-y-0.5 max-h-40 overflow-y-auto">
           {[...swings].reverse().map((s) => (
             <div key={s.id} className="flex items-center gap-2 font-mono text-[11px]">

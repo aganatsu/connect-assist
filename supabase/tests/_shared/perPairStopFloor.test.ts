@@ -66,15 +66,15 @@ Deno.test("the resolver rejects values that would silently disable the floor", (
 });
 
 Deno.test("every floor call site honours the override, including the cap", () => {
-  // Three sites call the resolver directly: market entry, the zone route, and
-  // the shadow instrumentation. The impulse SL cap is a MULTIPLE of the floor
+  // Four sites call the resolver directly: market entry, the zone route, the
+  // shadow instrumentation, and My Levels Live's minimum stop (2026-12-24). The impulse SL cap is a MULTIPLE of the floor
   // and used to be a fourth call; it now reads `zoneStaticMinSlPips`, which is
   // that same call in the same scope. Single-sourced deliberately — the scan
   // snapshot records the cap, and a recomputed copy could drift from the number
   // the engine was actually given.
   assertEquals(
-    (scanner.match(/resolveStaticFloorPips\(pairConfig, pair\)/g) ?? []).length, 3,
-    "market entry, zone route, and the shadow instrumentation",
+    (scanner.match(/resolveStaticFloorPips\(pairConfig, pair\)/g) ?? []).length, 4,
+    "market entry, zone route, the shadow instrumentation, and My Levels Live",
   );
   // The cap must still be derived from the resolved floor, never the constant.
   assertEquals(
