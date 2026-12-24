@@ -101,7 +101,7 @@ export function MyLevelsPanel({ symbol, marks, lastPrice, suggestions, onTimefra
           </button>
         )}
         {swings.length === 0 && <div className="text-[11px] text-muted-foreground">None yet — on the 1H, click a candle (or a grey “?” suggestion) to mark a swing.</div>}
-        <div className="text-[10px] text-muted-foreground">H = potential first high of a new uptrend (reads like HH) · L = potential first low of a new downtrend (reads like LL)</div>
+        <div className="text-[10px] text-muted-foreground">H = potential first high of a new uptrend: a turn only if it's above your previous high, otherwise it reads as a lower high (retracement). L = the mirror: a turn only if it's below your previous low, otherwise it reads as a higher low.</div>
         <div className="space-y-0.5 max-h-40 overflow-y-auto">
           {[...swings].reverse().map((s) => (
             <div key={s.id} className="flex items-center gap-2 font-mono text-[11px]">
