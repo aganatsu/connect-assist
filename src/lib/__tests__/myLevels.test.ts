@@ -62,3 +62,18 @@ describe("rowsToMarks", () => {
     expect(m.swings[0].barTime).toBe("2026-12-20T08:00:00.000Z");
   });
 });
+
+describe("My Levels style: swings per timeframe", () => {
+  it("maps chart timeframes to swing timeframes (1D / 4H are lines only)", async () => {
+    const { chartSwingTf } = await import("@/lib/myLevels");
+    expect(["1h", "30min", "15min", "10min", "5min", "4h", "1day"].map(chartSwingTf)).toEqual(["1h", "30m", "15m", "10m", "5m", null, null]);
+  });
+  it("keeps each swing's timeframe (absent = 1H)", async () => {
+    const { rowsToMarks } = await import("@/lib/myLevels");
+    const m = rowsToMarks([
+      { id: "a", symbol: "XAU/USD", kind: "swing", timeframe: "15m", price: 1, label: "LH", bar_time: "2026-12-24T10:00:00Z", status: "active" },
+      { id: "b", symbol: "XAU/USD", kind: "swing", timeframe: "1h", price: 2, label: "HL", bar_time: "2026-12-24T09:00:00Z", status: "active" },
+    ]);
+    expect(m.swings.map((s) => [s.id, s.timeframe])).toEqual([["b", "1h"], ["a", "15m"]]);
+  });
+});

@@ -1,9 +1,11 @@
 /**
- * My Levels — chart area: the owner's lines and swings, and the click menu that marks / edits swings on the 1H.
+ * My Levels — chart area: the owner's lines and swings, and the click menu that marks / edits swings on the timeframe shown
+ * (1H = long-term structure; 30m / 15m / 10m / 5m = short-term structure, with the 1H swings drawn faintly underneath).
  */
 import { useState } from "react";
 import MyLevelsChart, { type BarClick } from "@/components/MyLevelsChart";
-import { menuFor, type MenuItem, type SuggestedSwing } from "@/lib/myLevels";
+import { chartSwingTf, menuFor, type MenuItem, type SuggestedSwing } from "@/lib/myLevels";
+import { swingTf, SWING_TF_LABEL } from "../../supabase/functions/_shared/ownerMarks.ts";
 import { useOwnerMarkActions, type OwnerMarks } from "@/lib/ownerMarksApi";
 
 interface Props {
@@ -19,27 +21,31 @@ export function MyLevelsView({ candles, symbol, timeframe, marks, suggestions, l
   const act = useOwnerMarkActions(symbol);
   const [menu, setMenu] = useState<(BarClick & ReturnType<typeof menuFor>) | null>(null);
   const [err, setErr] = useState<string | null>(null);
-  const editable = timeframe === "1h";
+  const tf = chartSwingTf(timeframe), editable = tf != null;
+  const allSwings = marks?.swings ?? [];
+  const here = tf ? allSwings.filter((s) => swingTf(s) === tf) : [];
+  const context = tf && tf !== "1h" ? allSwings.filter((s) => swingTf(s) === "1h") : [];
 
   const choose = async (it: MenuItem, click: BarClick) => {
     setMenu(null); setErr(null);
     try {
       if (it.kind === "delete") await act.deleteMark.mutateAsync(it.id);
-      else await act.setSwing.mutateAsync({ id: it.kind === "set" ? it.id : undefined, barTime: click.barTime, price: it.price, label: it.label });
+      else await act.setSwing.mutateAsync({ id: it.kind === "set" ? it.id : undefined, barTime: click.barTime, price: it.price, label: it.label, timeframe: tf ?? "1h" });
     } catch (e) { setErr((e as Error).message); }
   };
 
   return (
     <div className="relative w-full h-full">
-      <MyLevelsChart candles={candles} symbol={symbol} swingsEditable={editable} levels={marks?.levels ?? []} swings={marks?.swings ?? []}
+      <MyLevelsChart candles={candles} symbol={symbol} swingsEditable={editable} levels={marks?.levels ?? []} swings={here} contextSwings={context}
         suggestions={editable ? suggestions : []} loading={loading}
-        onBarClick={editable ? (c) => setMenu({ ...c, ...menuFor(c.bar, c.barTime, marks?.swings ?? [], suggestions) }) : undefined} />
+        onBarClick={editable ? (c) => setMenu({ ...c, ...menuFor(c.bar, c.barTime, here, suggestions) }) : undefined} />
       <div className="absolute top-2 left-2 z-[3] text-[10px] bg-background/80 border border-border rounded px-2 py-1 pointer-events-none space-x-2">
         <span style={{ color: "#ef4444" }}>━ Daily</span>
         <span style={{ color: "#15803d" }}>━ 4H</span>
-        <span>━ your swings</span>
+        <span>━ your {tf ? SWING_TF_LABEL[tf] : ""} swings</span>
+        {context.length > 0 && <span className="text-muted-foreground">┄ your 1H swings</span>}
         <span className="text-muted-foreground">● ? = bot suggestion</span>
-        <span className="text-muted-foreground">{editable ? "· click a candle to mark a swing" : "· swings are marked on the 1H — switch to 1H"}</span>
+        <span className="text-muted-foreground">{editable ? "· click a candle to mark a swing" : "· swings are marked on 1H (long-term) or 30M–5M (short-term)"}</span>
       </div>
       {err && <div className="absolute top-9 left-2 z-[4] text-[11px] text-destructive bg-background/90 border border-destructive/40 rounded px-2 py-1">Couldn't save: {err}</div>}
       {menu && (

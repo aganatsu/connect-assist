@@ -9,7 +9,7 @@ export interface Instrument {
   contractSize?: number; // default 100000 for forex
 }
 
-export type Timeframe = '1week' | '1day' | '4h' | '1h' | '15min' | '5min';
+export type Timeframe = '1week' | '1day' | '4h' | '1h' | '30min' | '15min' | '10min' | '5min';
 
 export const INSTRUMENTS: Instrument[] = [
   // ── Forex Majors ──

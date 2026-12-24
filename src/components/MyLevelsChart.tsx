@@ -1,7 +1,8 @@
 /**
  * MyLevelsChart — the owner's own chart work (owner request 2026-12-24):
  *   • pasted lines — daily RED, 4H DARK GREEN (a dead line: grey, dashed);
- *   • the owner's 1H swings — a white zigzag with solid HH / HL / LH / LL markers;
+ *   • the owner's swings on this timeframe — a white zigzag with solid HH / HL / LH / LL markers;
+ *   • on 30m / 15m / 10m / 5m, the owner's 1H (long-term) swings as a faint dashed zigzag for context;
  *   • the bot's suggested swings — grey markers ("HL?"), not used until accepted.
  * Clicking a candle reports it to the page (onBarClick), which opens the mark menu.
  */
@@ -20,10 +21,13 @@ export interface BarClick { bar: Bar; barTime: string; x: number; y: number }
 interface Props {
   candles: Array<{ datetime: string; open: number; high: number; low: number; close: number }>;
   symbol: string;
-  /** Swings are marked on the 1H only; on other timeframes they are not drawn and clicks do nothing. */
+  /** Swings are marked on 1H / 30m / 15m / 10m / 5m; on 1D / 4H they are not drawn and clicks do nothing. */
   swingsEditable: boolean;
   levels: OwnerLevel[];
+  /** The owner's swings on THIS timeframe. */
   swings: OwnerSwing[];
+  /** Long-term (1H) swings shown faintly on a lower timeframe; never clickable. */
+  contextSwings?: OwnerSwing[];
   suggestions: SuggestedSwing[];
   onBarClick?: (c: BarClick) => void;
   loading?: boolean;
@@ -52,7 +56,7 @@ export function chartBars(candles: Props["candles"], symbol: string): Bar[] {
     .sort((a, b) => a.time - b.time);
 }
 
-export default function MyLevelsChart({ candles, symbol, swingsEditable, levels, swings, suggestions, onBarClick, loading }: Props) {
+export default function MyLevelsChart({ candles, symbol, swingsEditable, levels, swings, contextSwings = [], suggestions, onBarClick, loading }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
   const savedRange = useRef<SavedRange | null>(null);
   const clickRef = useRef(onBarClick);
@@ -60,7 +64,7 @@ export default function MyLevelsChart({ candles, symbol, swingsEditable, levels,
   const { resolvedTheme } = useTheme();
   const light = resolvedTheme === "light";
   const bars = useMemo(() => chartBars(candles, symbol), [candles, symbol]);
-  const marksKey = JSON.stringify([levels, swings, suggestions, swingsEditable]);
+  const marksKey = JSON.stringify([levels, swings, contextSwings, suggestions, swingsEditable]);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -94,6 +98,15 @@ export default function MyLevelsChart({ candles, symbol, swingsEditable, levels,
     }
 
     const markers: SeriesMarker<Time>[] = [];
+    if (swingsEditable && contextSwings.length) {
+      const ctx = contextSwings.map((s) => ({ ...s, t: snap(s.barTime) })).filter((s) => s.t != null);
+      const uniq = ctx.filter((s, i) => i === 0 || s.t !== ctx[i - 1].t);
+      if (uniq.length >= 2) {
+        const z = chart.addLineSeries({ color: light ? "rgba(15,23,42,0.35)" : "rgba(255,255,255,0.35)", lineWidth: 1, lineStyle: LineStyle.Dashed, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
+        z.setData(uniq.map((s) => ({ time: s.t as Time, value: s.price })));
+      }
+      for (const s of uniq) markers.push({ time: s.t as Time, position: isHigh(s.label) ? "aboveBar" : "belowBar", color: GREY, shape: "square", size: 0.5, text: `1H ${s.label}` });
+    }
     if (swingsEditable) {
       const own = swings.map((s) => ({ ...s, t: snap(s.barTime) })).filter((s) => s.t != null);
       if (own.length >= 2) {

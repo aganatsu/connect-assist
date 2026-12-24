@@ -11,9 +11,9 @@ import { TradesPanel } from "@/components/TradesPanel";
 import { MyLevelsView } from "@/components/MyLevelsView";
 import { MyLevelsPanel } from "@/components/MyLevelsPanel";
 import { chartBars } from "@/components/MyLevelsChart";
-import { suggestSwings } from "@/lib/myLevels";
+import { suggestSwings, chartSwingTf } from "@/lib/myLevels";
 import { useOwnerMarks } from "@/lib/ownerMarksApi";
-import { ownerTradeState } from "../../supabase/functions/_shared/ownerMarks.ts";
+import { aggregateBars, ownerLayers, ownerTradeState, SWING_TF_LABEL, SWING_TF_MINUTES } from "../../supabase/functions/_shared/ownerMarks.ts";
 import type { OverlayLayer as SMCOverlayLayer } from "@/components/SMCChart";
 import { ChartOverlayHUD, DEFAULT_VISIBILITY, type OverlayLayer, type OverlayVisibility } from "@/components/ChartOverlayHUD";
 import { ChartContextPanel } from "@/components/ChartContextPanel";
@@ -28,8 +28,11 @@ import {
 import { TrendingUp, TrendingDown, Target, Shield, Activity, Clock, CheckCircle, XCircle, Zap, Radio, ChevronRight, PanelRightOpen, PanelRightClose, ChevronDown, ChevronUp } from "lucide-react";
 import { unifyConfluence } from "@/lib/confluenceUnify";
 
-// My Levels: daily / 4H to see the lines, 1H to mark swings.
-const MY_LEVELS_TIMEFRAMES = TIMEFRAMES.filter(t => t.value === '1day' || t.value === '4h' || t.value === '1h');
+// My Levels: daily / 4H to see the lines; 1H = long-term swings; 30M / 15M / 10M / 5M = short-term swings.
+const MY_LEVELS_TIMEFRAMES: { value: Timeframe; label: string }[] = [
+  { value: '1day', label: '1D' }, { value: '4h', label: '4H' }, { value: '1h', label: '1H' },
+  { value: '30min', label: '30M' }, { value: '15min', label: '15M' }, { value: '10min', label: '10M' }, { value: '5min', label: '5M' },
+];
 
 // Timeframe-aware refresh intervals
 function getRefreshInterval(tf: Timeframe): number {
@@ -115,31 +118,49 @@ export default function Chart() {
 
   const { data: candleData } = useQuery({
     queryKey: ['chart-candles', selectedSymbol, selectedTimeframe],
-    queryFn: () => marketApi.candlesWithMeta(selectedSymbol, selectedTimeframe, 500),
+    // 10M is not offered by the data provider: built from 5M (same rule as the scanner, aggregateBars).
+    queryFn: async () => {
+      if (selectedTimeframe !== '10min') return marketApi.candlesWithMeta(selectedSymbol, selectedTimeframe, 500);
+      const r = await marketApi.candlesWithMeta(selectedSymbol, '5min', 1000);
+      const ms = (d: string) => Date.parse(/[zZ]|[+-]\d\d:?\d\d$/.test(d) ? d : d.replace(' ', 'T') + 'Z');
+      const agg = aggregateBars((r.candles as any[]).map((c) => ({ time: ms(c.datetime), open: +c.open, high: +c.high, low: +c.low, close: +c.close })), 10);
+      return { ...r, candles: agg.map((b) => ({ datetime: new Date(b.time).toISOString(), open: b.open, high: b.high, low: b.low, close: b.close, volume: 0 })) as any };
+    },
     staleTime: refreshInterval / 2,
     refetchInterval: refreshInterval,
   });
   const candles = candleData?.candles;
   const candleSource: CandleSource = candleData?.source ?? "unknown";
 
-  // My Levels: the owner's lines and 1H swings, and the bot's swing suggestions (1H only).
+  // My Levels: the owner's lines and swings, and the bot's swing suggestions on the timeframe shown.
   const ownerMarksQ = useOwnerMarks(selectedSymbol, viewMode === 'levels');
   const [hideSuggestions, setHideSuggestionsState] = useState(() => localStorage.getItem('myLevels.hideSuggestions') === '1');
   const setHideSuggestions = useCallback((v: boolean) => { setHideSuggestionsState(v); localStorage.setItem('myLevels.hideSuggestions', v ? '1' : '0'); }, []);
   const myLevelsSuggestions = useMemo(
-    () => (viewMode === 'levels' && !hideSuggestions && selectedTimeframe === '1h' && candles?.length && ownerMarksQ.data
-      ? suggestSwings(chartBars(candles as any[], selectedSymbol), ownerMarksQ.data.swings) : []),
+    () => {
+      const tf = chartSwingTf(selectedTimeframe);
+      return viewMode === 'levels' && !hideSuggestions && tf && candles?.length && ownerMarksQ.data
+        ? suggestSwings(chartBars(candles as any[], selectedSymbol), ownerMarksQ.data.swings.filter(s => (s.timeframe ?? '1h') === tf)) : [];
+    },
     [viewMode, hideSuggestions, selectedTimeframe, candles, selectedSymbol, ownerMarksQ.data],
   );
-  // The side the bot trades from the owner's swings — same rule as the scanner (ownerTradeState). A CLOSED 1H candle beyond the
-  // last LH / HL flips it; the 1H candles are only on hand in the 1H view, so elsewhere the panel reads the swings alone.
+  // The sides the bot trades from the owner's swings — same rules as the scanner (ownerLayers + ownerTradeState). Long-term =
+  // 1H swings on 1H closes; short-term = the lower timeframe with the latest swing, on its own closes. A layer's flips are
+  // checked against the candles only while its timeframe is on screen; otherwise the panel reads the swings alone.
   const myLevelsState = useMemo(() => {
     if (viewMode !== 'levels' || !ownerMarksQ.data) return null;
-    const now = Date.now();
-    const closed = selectedTimeframe === '1h' && candles?.length
-      ? chartBars(candles as any[], selectedSymbol).filter(b => b.time * 1000 + 3_600_000 <= now).map(b => ({ time: b.time * 1000, high: b.high, low: b.low, close: b.close }))
+    const now = Date.now(), tfHere = chartSwingTf(selectedTimeframe);
+    const closedFor = (tf: string) => tfHere === tf && candles?.length
+      ? chartBars(candles as any[], selectedSymbol).filter(b => b.time * 1000 + SWING_TF_MINUTES[tf as keyof typeof SWING_TF_MINUTES] * 60_000 <= now).map(b => ({ time: b.time * 1000, high: b.high, low: b.low, close: b.close }))
       : [];
-    return { ...ownerTradeState(ownerMarksQ.data.swings, closed), checkedCandles: closed.length > 0 };
+    const layers = ownerLayers(ownerMarksQ.data.swings);
+    const ltBars = closedFor('1h');
+    const lt = { ...ownerTradeState(layers.lt, ltBars), checkedCandles: ltBars.length > 0 };
+    const st = layers.st ? (() => {
+      const b = closedFor(layers.st!.tf);
+      return { ...ownerTradeState(layers.st!.swings, b, { tfLabel: SWING_TF_LABEL[layers.st!.tf] }), checkedCandles: b.length > 0, tf: layers.st!.tf };
+    })() : null;
+    return { lt, st };
   }, [viewMode, selectedTimeframe, candles, selectedSymbol, ownerMarksQ.data]);
 
   const { data: dailyCandles } = useQuery({
@@ -419,7 +440,7 @@ export default function Chart() {
 
   const myLevelsPanel = (
     <MyLevelsPanel symbol={selectedSymbol} marks={ownerMarksQ.data} lastPrice={quote?.price ?? (candles?.length ? (candles as any[])[candles.length - 1].close : null)}
-      suggestions={myLevelsSuggestions} is1h={selectedTimeframe === '1h'} onTimeframe1h={() => setSelectedTimeframe('1h')}
+      suggestions={myLevelsSuggestions} swingTf={chartSwingTf(selectedTimeframe)} onTimeframe1h={() => setSelectedTimeframe('1h')}
       hideSuggestions={hideSuggestions} onHideSuggestions={setHideSuggestions} state={myLevelsState}
       loading={ownerMarksQ.isLoading} error={ownerMarksQ.error ? String((ownerMarksQ.error as any)?.message ?? ownerMarksQ.error) : null} />
   );
