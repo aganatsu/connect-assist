@@ -3,13 +3,16 @@
 //
 //   Levels: pasted from TradingView. Daily lines are drawn RED, 4H lines DARK GREEN. A line below price is support,
 //           above price resistance — its role is its side of price, never stored.
-//   Swings: marked on the 1H (HH / HL / LH / LL). Direction = the last swing high + the last swing low:
+//   Swings: marked on the 1H (HH / HL / LH / LL, plus H / L). Direction = the last swing high + the last swing low:
 //           HH + HL → longs only, LH + LL → shorts only, anything else → no trade.
+//           H = the potential FIRST high of a new uptrend (after LH/LL) and counts like an HH; L = the potential first
+//           low of a new downtrend and counts like an LL (owner, 2026-12-24). So LL → H = no trade (shorts stop),
+//           then H + HL = longs; HH → L = no trade, then L + LH = shorts.
 //           A 1H close through the last HL (longs) / LH (shorts) breaks the owner's structure.
 
 export type LevelTf = "1d" | "4h";
-export type SwingLabel = "HH" | "HL" | "LH" | "LL";
-export const SWING_LABELS: readonly SwingLabel[] = ["HH", "HL", "LH", "LL"];
+export type SwingLabel = "HH" | "HL" | "LH" | "LL" | "H" | "L";
+export const SWING_LABELS: readonly SwingLabel[] = ["HH", "HL", "LH", "LL", "H", "L"];
 
 export interface OwnerLevel { id?: string; symbol: string; timeframe: LevelTf; price: number; status?: "active" | "dead" }
 export interface OwnerSwing { id?: string; symbol: string; barTime: string; price: number; label: SwingLabel }
@@ -18,9 +21,11 @@ export interface OwnerSwing { id?: string; symbol: string; barTime: string; pric
 export const OWNER_LEVEL_COLOR: Record<LevelTf, string> = { "1d": "#ef4444", "4h": "#15803d" };
 export const OWNER_LEVEL_NAME: Record<LevelTf, string> = { "1d": "Daily", "4h": "4H" };
 
-const isHighLabel = (l: SwingLabel) => l === "HH" || l === "LH";
+export const isHighLabel = (l: SwingLabel) => l === "HH" || l === "LH" || l === "H";
+/** For direction: H starts a new uptrend (reads as HH), L starts a new downtrend (reads as LL). */
+const asTrend = (l: SwingLabel): SwingLabel => (l === "H" ? "HH" : l === "L" ? "LL" : l);
 
-/** A swing sits on its candle's high (HH, LH) or low (HL, LL) — clicks snap there. */
+/** A swing sits on its candle's high (HH, LH, H) or low (HL, LL, L) — clicks snap there. */
 export function snapSwingPrice(candle: { high: number; low: number }, label: SwingLabel): number {
   return isHighLabel(label) ? candle.high : candle.low;
 }
@@ -61,13 +66,15 @@ export function directionFromSwings(swings: OwnerSwing[]): OwnerDirection {
   if (!lastHigh || !lastLow) {
     return { direction: null, lastHigh, lastLow, invalidation: null, reason: "Mark at least one swing high and one swing low on the 1H" };
   }
-  if (lastHigh.label === "HH" && lastLow.label === "HL") {
-    return { direction: "long", lastHigh, lastLow, invalidation: lastLow.price, reason: "HH + HL → longs only" };
+  const hi = asTrend(lastHigh.label), lo = asTrend(lastLow.label), pair = `${lastHigh.label} + ${lastLow.label}`;
+  if (hi === "HH" && lo === "HL") {
+    return { direction: "long", lastHigh, lastLow, invalidation: lastLow.price, reason: `${pair} → longs only` };
   }
-  if (lastHigh.label === "LH" && lastLow.label === "LL") {
-    return { direction: "short", lastHigh, lastLow, invalidation: lastHigh.price, reason: "LH + LL → shorts only" };
+  if (hi === "LH" && lo === "LL") {
+    return { direction: "short", lastHigh, lastLow, invalidation: lastHigh.price, reason: `${pair} → shorts only` };
   }
-  return { direction: null, lastHigh, lastLow, invalidation: null, reason: `${lastHigh.label} + ${lastLow.label} → mixed, no trade` };
+  const why = lastHigh.label === "H" ? " (downtrend in doubt — waiting for your HL)" : lastLow.label === "L" ? " (uptrend in doubt — waiting for your LH)" : "";
+  return { direction: null, lastHigh, lastLow, invalidation: null, reason: `${pair} → mixed, no trade${why}` };
 }
 
 /** True when a 1H close has broken the owner's structure (below the last HL for longs, above the last LH for shorts). */
@@ -78,3 +85,39 @@ export function structureBroken(d: OwnerDirection, close1h: number): boolean {
 
 /** A line's role is its side of price. */
 export const levelRole = (price: number, lastPrice: number): "support" | "resistance" => (price < lastPrice ? "support" : "resistance");
+
+/**
+ * The first CLOSED 1H candle after the owner's latest swing that closed through the structure's invalidation
+ * (below the last HL for longs, above the last LH for shorts), or null. Pass closed candles only.
+ */
+export function structureBreak(d: OwnerDirection, closed1h: { time: number; close: number }[]): { time: number; close: number } | null {
+  if (d.invalidation == null || d.direction == null || !d.lastHigh || !d.lastLow) return null;
+  const after = Math.max(Date.parse(d.lastHigh.barTime), Date.parse(d.lastLow.barTime));
+  return closed1h.find((c) => c.time > after && (d.direction === "long" ? c.close < d.invalidation! : c.close > d.invalidation!)) ?? null;
+}
+
+/**
+ * Labels that contradict the prices, oldest first: HH not above the previous swing high, LH not below it, HL not
+ * above the previous swing low, LL not below it; and two highs (or two lows) in a row. H / L are not price-checked
+ * (they mark a potential turn).
+ */
+export function labelWarnings(swings: OwnerSwing[], fmt: (p: number) => string = (p) => String(p)): string[] {
+  const s = [...swings].sort((a, b) => Date.parse(a.barTime) - Date.parse(b.barTime));
+  const out: string[] = [];
+  let prevHigh: OwnerSwing | null = null, prevLow: OwnerSwing | null = null, prev: OwnerSwing | null = null;
+  for (const w of s) {
+    const high = isHighLabel(w.label);
+    if (prev && isHighLabel(prev.label) === high) out.push(`Two swing ${high ? "highs" : "lows"} in a row (${prev.label} ${fmt(prev.price)} then ${w.label} ${fmt(w.price)}) — is a ${high ? "low" : "high"} missing between them?`);
+    const ref = high ? prevHigh : prevLow;
+    if (ref) {
+      const above = w.price > ref.price, word = high ? "high" : "low";
+      if (w.label === "HH" && !above) out.push(`Your HH at ${fmt(w.price)} is not above your previous ${word} ${fmt(ref.price)} — should it be LH?`);
+      if (w.label === "LH" && above) out.push(`Your LH at ${fmt(w.price)} is above your previous ${word} ${fmt(ref.price)} — should it be HH?`);
+      if (w.label === "HL" && !above) out.push(`Your HL at ${fmt(w.price)} is not above your previous ${word} ${fmt(ref.price)} — should it be LL?`);
+      if (w.label === "LL" && above) out.push(`Your LL at ${fmt(w.price)} is above your previous ${word} ${fmt(ref.price)} — should it be HL?`);
+    }
+    if (high) prevHigh = w; else prevLow = w;
+    prev = w;
+  }
+  return out;
+}
