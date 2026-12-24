@@ -7,7 +7,10 @@
  *   2. switch OFF → no order, and a live My Levels order left over is cancelled with the reason;
  *   3. ON with the side flipped to longs (LH 1.0990 closed above) → the leftover short order is cancelled;
  *   4. a touched order whose 5-minute reversal confirms → filled at market, stop RE-ANCHORED to the real fill (line + room,
- *      at least the minimum stop from the fill), target re-picked, the planned geometry kept in signal_reason.
+ *      at least the minimum stop from the fill), target re-picked, the planned geometry kept in signal_reason; the position
+ *      carries the My Levels style's management (all off) as trade_overrides;
+ *   5. My Levels style: 1H says LONGS, 15m says SHORTS → a short-term sell on the line above (MYL-ST-4h) whose target is the
+ *      long-term buy line; the long-term buy line itself is too far for now (waiting). Management off on the order.
  */
 import { assert, assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
 import { FakeDb, type Row, withEnv, withFakeClock, withStubbedNetwork } from "./scannerHarness.ts";
@@ -22,7 +25,7 @@ const LEVEL: Record<string, number> = { "EUR/USD": 1.1, "USD/JPY": 150, "GBP/USD
 const priceOf = (s: string) => LEVEL[s.includes("/") ? s : `${s.slice(0, 3)}/${s.slice(3)}`] ?? 1;
 const iso = (min: number) => new Date(BASE + min * 60_000).toISOString();
 const mark = (r: Partial<Row>): Row => ({ id: crypto.randomUUID(), user_id: U, symbol: "EUR/USD", status: "active", label: null, bar_time: null, ...r });
-const swing = (label: string, price: number, minAgo: number) => mark({ kind: "swing", timeframe: "1h", label, price, bar_time: iso(-minAgo) });
+const swing = (label: string, price: number, minAgo: number, timeframe = "1h") => mark({ kind: "swing", timeframe, label, price, bar_time: iso(-minAgo) });
 const line = (timeframe: "1d" | "4h", price: number) => mark({ kind: "level", timeframe, price });
 const SHORT_MARKS = [swing("LH", 1.12, 600), swing("LL", 1.09, 300), line("4h", 1.1008), line("1d", 1.096)];
 const isEur = (sym: string) => sym === "EUR/USD" || sym === "EURUSD";
@@ -105,7 +108,8 @@ Deno.test("fill: the 5-minute reversal fills at market; stop re-anchored to the 
   // The touch bar is 9 five-minute bars before the last (anchoredSeries stamps the last bar just before the clock).
   const B2 = BASE + 7 * 86_400_000, at2 = (min: number) => new Date(B2 + min * 60_000).toISOString();
   const step = 5 * 60_000, lastBar = Math.floor(B2 / step) * step - step, touch = new Date(lastBar - 9 * step + 60_000).toISOString();
-  const ctx = { line: 1.1008, timeframe: "4h", room: 0.00025, minStop: 0.002, levels: [{ timeframe: "4h", price: 1.1008 }, { timeframe: "1d", price: 1.096 }], side: "LH + LL → shorts only", lock: null };
+  const ctx = { line: 1.1008, timeframe: "4h", room: 0.00025, minStop: 0.002, levels: [{ timeframe: "4h", price: 1.1008 }, { timeframe: "1d", price: 1.096 }], side: "LH + LL → shorts only", lock: null,
+    role: "lt", confirmTf: "5m", management: { confirmTf: "5m", partialTP: false, breakEven: false, trailing: false, maxHoldHours: 0 } };
   const touched: Row = {
     ...leftover("short"), id: "pend-row", order_id: "myl00002", status: "awaiting_confirmation", stop_loss: 1.1028, take_profit: 1.096, size: 2.5,
     entry_zone_low: 1.10055, entry_zone_high: 1.10105, refined_zone_low: 1.10055, refined_zone_high: 1.10105,
@@ -124,4 +128,26 @@ Deno.test("fill: the 5-minute reversal fills at market; stop re-anchored to the 
   const sr = JSON.parse(pos.signal_reason);
   assertEquals([sr.myLevelsFill.plannedStop, +Number(sr.originalSL).toFixed(5)], [1.1028, 1.10235]);
   assertEquals(Number(pos.size), 2.5);                              // same 20-pip risk → same size
+  assertEquals(pos.trade_overrides, { partialTPEnabled: false, breakEvenEnabled: false, trailingStopEnabled: false, maxHoldEnabled: false });
+  assertEquals(o.confirmation_timeframe, "5m");                      // the My Levels style's reversal timeframe
+});
+
+Deno.test("style: 1H LONGS + 15m SHORTS → short-term sell on the line above, targeting the long-term buy line", async () => {
+  const B3 = BASE + 14 * 86_400_000, at3 = (min: number) => new Date(B3 + min * 60_000).toISOString();
+  const m = (label: string, price: number, minAgo: number, timeframe: string) => mark({ kind: "swing", timeframe, label, price, bar_time: at3(-minAgo) });
+  const marks = [
+    m("HH", 1.098, 600, "1h"), m("HL", 1.095, 300, "1h"),             // long-term: longs (ends below 1.0950)
+    m("LH", 1.1004, 60, "15m"), m("LL", 1.0998, 30, "15m"),           // short-term: shorts (ends above 1.1004)
+    line("4h", 1.1008), line("4h", 1.097), line("1d", 1.104),
+  ];
+  const r = await run(true, marks, [], FLAT, B3);
+  const orders = r.db.rows("pending_orders").filter((o: any) => o.symbol === "EUR/USD") as any[];
+  assertEquals(orders.map((o) => [o.entry_zone_type, o.direction, Number(o.entry_price)]), [["MYL-ST-4h", "short", 1.1008]], JSON.stringify(r.eur?.myLevels));
+  assertEquals(Number(orders[0].take_profit), 1.097);                 // the long-term buy line
+  const sr = JSON.parse(orders[0].signal_reason);
+  assertEquals([sr.myLevels.role, sr.myLevels.confirmTf, sr.myLevels.fixedTarget.price], ["st", "5m", 1.097]);
+  assertEquals([sr.exitFlags.partialTPEnabled, sr.exitFlags.breakEvenEnabled, sr.exitFlags.trailingStopEnabled, sr.exitFlags.maxHoldEnabled], [false, false, false, false]);
+  const outs = r.eur.myLevels.outcomes.map((o: any) => [o.role, o.status]);
+  assert(outs.some((o: string[]) => o[0] === "lt" && o[1] === "my_levels_waiting"), JSON.stringify(outs));
+  assertEquals(r.eur.status, "my_levels_order_placed");
 });

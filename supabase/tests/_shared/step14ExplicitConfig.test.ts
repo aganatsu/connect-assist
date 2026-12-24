@@ -156,7 +156,7 @@ Deno.test("style overrides off: the style loop is skipped and the interval comes
 Deno.test("the hunt confirms on the resolved timeframe (no direct style lookup left)", () => {
   assert(scanner.includes("const confirmationTF = resolveConfirmationTimeframe(resolvedStyle, (config as any).confirmationTimeframe, styleOverridesMode);"));
   assert(scanner.includes("confirmationMinObservationUntil(nowStr, confirmationTF)"));
-  assert(scanner.includes("const confirmTF = confirmationTF;"));
+  assert(scanner.includes("let confirmTF = confirmationTF;"));   // My Levels orders may override it with their own (2026-12-24)
   assert(!/styleConfirmationTimeframe\(resolvedStyle\)\)/.test(scanner.replace(/confirmationTF !== styleConfirmationTimeframe\(resolvedStyle\)/g, "")), "no other direct lookup");
 });
 

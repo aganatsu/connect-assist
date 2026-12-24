@@ -4,7 +4,7 @@
  */
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
-import type { LevelTf, SwingLabel } from "../../supabase/functions/_shared/ownerMarks.ts";
+import type { LevelTf, SwingLabel, SwingTf } from "../../supabase/functions/_shared/ownerMarks.ts";
 import { rowsToMarks, type OwnerMarks, type OwnerMarkRow as Row } from "@/lib/myLevels";
 export type { OwnerMarks };
 
@@ -40,16 +40,17 @@ export function useOwnerMarkActions(symbol: string) {
       check(await table().insert(fresh.map((price) => ({ symbol, kind: "level", timeframe, price }))));
     } }),
     deleteMark: useMutation({ onSuccess: done, mutationFn: async (id: string) => { check(await table().delete().eq("id", id)); } }),
-    /** Set (add or relabel) the swing on a 1H candle. */
-    setSwing: useMutation({ onSuccess: done, mutationFn: async ({ id, barTime, price, label }: { id?: string; barTime: string; price: number; label: SwingLabel }) => {
+    /** Set (add or relabel) the swing on a candle of `timeframe` (1H = long-term; 30m / 15m / 10m / 5m = short-term). */
+    setSwing: useMutation({ onSuccess: done, mutationFn: async ({ id, barTime, price, label, timeframe = "1h" }: { id?: string; barTime: string; price: number; label: SwingLabel; timeframe?: SwingTf }) => {
       if (id) check(await table().update({ label, price, updated_at: new Date().toISOString() }).eq("id", id));
-      else check(await table().insert({ symbol, kind: "swing", timeframe: "1h", bar_time: barTime, price, label }));
+      else check(await table().insert({ symbol, kind: "swing", timeframe, bar_time: barTime, price, label }));
     } }),
     /** Accept many bot suggestions at once. */
-    acceptSwings: useMutation({ onSuccess: done, mutationFn: async (list: { barTime: string; price: number; label: SwingLabel }[]) => {
+    acceptSwings: useMutation({ onSuccess: done, mutationFn: async ({ list, timeframe = "1h" }: { list: { barTime: string; price: number; label: SwingLabel }[]; timeframe?: SwingTf }) => {
       if (!list.length) return;
-      check(await table().insert(list.map((s) => ({ symbol, kind: "swing", timeframe: "1h", bar_time: s.barTime, price: s.price, label: s.label }))));
+      check(await table().insert(list.map((s) => ({ symbol, kind: "swing", timeframe, bar_time: s.barTime, price: s.price, label: s.label }))));
     } }),
-    clearSwings: useMutation({ onSuccess: done, mutationFn: async () => { check(await table().delete().eq("symbol", symbol).eq("kind", "swing")); } }),
+    /** Delete the owner's swings on one timeframe. */
+    clearSwings: useMutation({ onSuccess: done, mutationFn: async (timeframe: SwingTf = "1h") => { check(await table().delete().eq("symbol", symbol).eq("kind", "swing").eq("timeframe", timeframe)); } }),
   };
 }

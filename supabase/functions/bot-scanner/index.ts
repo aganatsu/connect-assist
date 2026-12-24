@@ -160,8 +160,8 @@ import { STRUCTURE_PAIRS } from "../_shared/structure/canonicalBars.ts";
 import { recordBrokerClose, recordBrokerOpen, recordBrokerOpenSkipped } from "../_shared/brokerPriceLog.ts";
 import { isV3Order, latestDecision, legAsImpulse, loadOnContext, planFromDecision, v3TrendNow, v3ZoneType, fxOpenAt, V3_ENGINE_VERSION, type OnContext, type ShadowDecisionRow } from "../_shared/iov3/onMode.ts";
 import { biasNow as s15BiasNow, closedBars, isScalper15Order, planScalper15, plannedR as s15PlannedR, resolveScalper15, S15_ZONE_PREFIX } from "../_shared/scalper15.ts";
-import { ownerLock, ownerTradeState, type Bar1h, type OwnerLock, type OwnerSwing, type OwnerTradeState } from "../_shared/ownerMarks.ts";
-import { isMyLevelsOrder, myLevelsCancelReason, myLevelsFillGeometry, MYL_ORDER_TTL_MS, MYL_ZONE_PREFIX, planMyLevelsOrder, resolveMyLevelsLive, type MyLevelsLine, type MyLevelsOrderCtx } from "../_shared/myLevelsLive.ts";
+import { aggregateBars, ownerLayers, ownerLock, ownerTradeState, swingTf, SWING_TF_LABEL, SWING_TF_MINUTES, type Bar1h, type OwnerSwing, type SwingTf } from "../_shared/ownerMarks.ts";
+import { isMyLevelsOrder, myLevelsFillGeometry, myLevelsOrderCancelReason, myLevelsRole, myLevelsTradeOverrides, myLevelsZoneType, MYL_ORDER_TTL_MS, MYL_ZONE_PREFIX, planMyLevelsOrders, resolveMyLevelsLive, resolveMyLevelsSettings, type MyLevelsLine, type MyLevelsOrderCtx, type MyLevelsPairState } from "../_shared/myLevelsLive.ts";
 import { BREAKER_DEAD_REASON, BREAKER_LIVE_PAIRS, BREAKER_ORDER_TTL_MS, BRK_ZONE_PREFIX, breakerTouchSignal, isBreakerOrder, orderForFlip, planBreakerOrders, resolveBreakerLive } from "../_shared/breaker/breakerLive.ts";
 import {
   detectSession as sharedDetectSession,
@@ -2317,6 +2317,8 @@ export async function runScanForUser(supabase: any, userId: string, opts?: { isM
   const intervalMinutes = styleOverridesMode === "off"
     ? (config.scanIntervalMinutes ?? 15)
     : ((STYLE_OVERRIDES as any)[_intervalStyle]?.scanIntervalMinutes ?? config.scanIntervalMinutes ?? 15);
+  // My Levels style (owner 2026-12-24): with My Levels Live on, the gate uses the interval set in Bot Config, not the style's.
+  const gateMinutes = resolveMyLevelsLive((config as any).__rawConfigJson ?? null) ? (config.scanIntervalMinutes ?? 15) : intervalMinutes;
   if (!opts?.isManualScan && !opts?.isManagementOnly) {
     // IMPORTANT: management-only cycles (every 60s) and game-plan rows also write
     // scan_logs rows. If we take the newest row blindly, the elapsed time is always
@@ -2338,11 +2340,13 @@ export async function runScanForUser(supabase: any, userId: string, opts?: { isM
     if (lastScan?.created_at) {
       const elapsedMs = Date.now() - new Date(lastScan.created_at).getTime();
       const elapsedMin = elapsedMs / 60_000;
-      if (elapsedMin < intervalMinutes) {
-        console.log(`[scan-interval] Skipping — only ${elapsedMin.toFixed(1)}min since last real scan (interval: ${intervalMinutes}min)`);
+      // 30 s of slack: the cron fires on the minute and the previous scan logged a few seconds after ITS start, so a strict
+      // comparison skipped every other run (2026-12-24: 19:40:10 → 19:45:05 = 4.9 min, skipped; a 15-minute interval ran every 20).
+      if (elapsedMin < gateMinutes - 0.5) {
+        console.log(`[scan-interval] Skipping — only ${elapsedMin.toFixed(1)}min since last real scan (interval: ${gateMinutes}min)`);
         // Release the scan lock before returning
         await supabase.from("paper_accounts").update({ scan_lock_until: null }).eq("user_id", userId);
-        return { pairsScanned: 0, signalsFound: 0, tradesPlaced: 0, skippedReason: `interval (${Math.ceil(intervalMinutes - elapsedMin)}min remaining)`, scanCycleId };
+        return { pairsScanned: 0, signalsFound: 0, tradesPlaced: 0, skippedReason: `interval (${Math.ceil(gateMinutes - elapsedMin)}min remaining)`, scanCycleId };
       }
     }
   }
@@ -4235,7 +4239,14 @@ export async function runScanForUser(supabase: any, userId: string, opts?: { isM
           // bot-scanner already IMPORTED STYLE_CONFIRMATION_TIMEFRAME and used
           // it in exactly one place — a console.log at :2174 announcing the
           // right timeframe before hunting on the wrong one.
-          const confirmTF = confirmationTF;
+          // My Levels: each order carries the My Levels style's reversal-check timeframe (signal_reason.myLevels.confirmTf).
+          let confirmTF = confirmationTF;
+          if (isMyLevelsOrder(pending)) {
+            try {
+              const c = (typeof pending.signal_reason === "string" ? JSON.parse(pending.signal_reason) : pending.signal_reason)?.myLevels?.confirmTf;
+              if (c === "1m" || c === "5m" || c === "15m" || c === "30m") confirmTF = c;
+            } catch { /* the style's timeframe */ }
+          }
           const confirmRange = getEntryRange(confirmTF);
           const confirmCandles = await huntFetch(pending.symbol, confirmTF, confirmRange, "pending_confirmation");
           if (confirmCandles.length < MIN_CONFIRMATION_CANDLES) {
@@ -4430,6 +4441,7 @@ export async function runScanForUser(supabase: any, userId: string, opts?: { isM
           // stop from the fill; target re-picked from the owner's lines), size scaled to keep the money at risk. The owner
           // then adjusts them on the position (owner decision 2026-12-24).
           let mylFill: Record<string, unknown> | null = null;
+          let mylOverrides: Record<string, unknown> | null = null;
           if (isMyLevelsOrder(pending)) {
             let mylSr: any = {};
             try { mylSr = typeof pending.signal_reason === "string" ? JSON.parse(pending.signal_reason) : (pending.signal_reason || {}); } catch { /* keep planned geometry */ }
@@ -4440,6 +4452,7 @@ export async function runScanForUser(supabase: any, userId: string, opts?: { isM
                 plannedEntry: entryPrice, plannedStop: Number(pending.stop_loss), plannedSize: Number(pending.size),
               });
               mylFill = { plannedStop: Number(pending.stop_loss), plannedTarget: Number(pending.take_profit), plannedSize: Number(pending.size), ...g };
+              if (ctx.management) mylOverrides = myLevelsTradeOverrides(ctx.management);
               pending.stop_loss = g.stop; pending.take_profit = g.target; pending.size = g.size;
               console.log(`[my-levels] ${pending.symbol} fill ${currentPrice}: SL ${g.stop} · TP ${g.target} (${g.targetWhy}, ${g.ratio.toFixed(2)}R) · ${g.size} lots`);
             }
@@ -4574,6 +4587,8 @@ export async function runScanForUser(supabase: any, userId: string, opts?: { isM
             trigger_price: entryPrice.toString(),
             // Step 15: the order's lifecycle identity follows it into the position.
             signal_id: (pending as any).signal_id ?? null,
+            // My Levels style: the position's own management (both managers read trade_overrides before the live config).
+            ...(mylOverrides ? { trade_overrides: mylOverrides } : {}),
           };
 
           const pendingFillPatch = {
@@ -4987,7 +5002,7 @@ export async function runScanForUser(supabase: any, userId: string, opts?: { isM
   // (2026-12-24: at the position cap the scan returned before the old spot and no alert could ever fire).
   const ownerStructureChecks: any[] = [];
   const myLevelsLive = resolveMyLevelsLive((config as any).__rawConfigJson ?? null);
-  const ownerStates = new Map<string, { state: OwnerTradeState; lock: OwnerLock; levels: MyLevelsLine[] }>();
+  const ownerStates = new Map<string, MyLevelsPairState>();
   try {
     const { data: omRows, error: omErr } = await supabase.from("owner_chart_marks")
       .select("symbol,kind,timeframe,label,price,bar_time,status").eq("user_id", userId);
@@ -4995,7 +5010,7 @@ export async function runScanForUser(supabase: any, userId: string, opts?: { isM
     const omBySym = new Map<string, { swings: OwnerSwing[]; levels: MyLevelsLine[] }>();
     for (const r of (omRows ?? []) as any[]) {
       const g = omBySym.get(r.symbol) ?? { swings: [], levels: [] };
-      if (r.kind === "swing") g.swings.push({ symbol: r.symbol, barTime: new Date(r.bar_time).toISOString(), price: Number(r.price), label: r.label });
+      if (r.kind === "swing") g.swings.push({ symbol: r.symbol, barTime: new Date(r.bar_time).toISOString(), price: Number(r.price), label: r.label, timeframe: swingTf(r) });
       else if (r.kind === "level" && r.status === "active" && (r.timeframe === "1d" || r.timeframe === "4h")) g.levels.push({ timeframe: r.timeframe, price: Number(r.price) });
       omBySym.set(r.symbol, g);
     }
@@ -5017,13 +5032,27 @@ export async function runScanForUser(supabase: any, userId: string, opts?: { isM
       const check: any = { symbol: sym, swings: g.swings.length, lines: g.levels.length };
       ownerStructureChecks.push(check);
       if (!SUPPORTED_SYMBOLS[sym]) { check.reason = "symbol not supported by the scanner"; continue; }
-      const bars: Bar1h[] = closedBars(await cachedFetch(sym, "1h", "5d", "owner_structure"), "1h", Date.now())
-        .map((c: any) => ({ time: Date.parse(c.datetime), high: c.high, low: c.low, close: c.close }));
-      const state = ownerTradeState(g.swings, bars);
-      const trades = mylClosedRows.filter((t) => t.symbol === sym && (t.direction === "long" || t.direction === "short"))
+      // Long-term layer = the owner's 1H swings on 1H closes; short-term layer = their swings on ONE lower timeframe, on that
+      // timeframe's closes (10m built from 5m). Each layer has its own stop-out lock (trades tagged MYL-<tf> / MYL-ST-<tf>).
+      const layers = ownerLayers(g.swings);
+      const toBars = (rows: any[]): Bar1h[] => rows.map((c: any) => ({ time: Date.parse(c.datetime), open: c.open, high: c.high, low: c.low, close: c.close }));
+      const closedOf = (b: Bar1h[], tf: SwingTf) => b.filter((x) => x.time + SWING_TF_MINUTES[tf] * 60_000 <= Date.now());
+      const bars = closedOf(toBars(await cachedFetch(sym, "1h", "5d", "owner_structure")), "1h");
+      const state = ownerTradeState(layers.lt, bars);
+      const tradesOf = (st: boolean) => mylClosedRows.filter((t) => t.symbol === sym && (t.direction === "long" || t.direction === "short") && t.entry_zone_timeframe.startsWith(`${MYL_ZONE_PREFIX}-ST-`) === st)
         .map((t) => ({ direction: t.direction, closedAt: Date.parse(t.closed_at), stoppedOut: t.close_reason === "sl_hit" && Number(t.pnl) < 0 }));
-      const lock = ownerLock(state, g.swings, bars, trades);
-      ownerStates.set(sym, { state, lock, levels: g.levels });
+      const lock = ownerLock(state, layers.lt, bars, tradesOf(false));
+      let stLayer: MyLevelsPairState["st"] = null;
+      if (layers.st) {
+        const tf = layers.st.tf, label = SWING_TF_LABEL[tf];
+        const raw = tf === "10m" ? aggregateBars(toBars(await cachedFetch(sym, "5m", "5d", "owner_structure")), 10) : toBars(await cachedFetch(sym, tf, "5d", "owner_structure"));
+        const stBars = closedOf(raw, tf);
+        const stState = ownerTradeState(layers.st.swings, stBars, { tfLabel: label });
+        const stLock = ownerLock(stState, layers.st.swings, stBars, tradesOf(true), { barMs: SWING_TF_MINUTES[tf] * 60_000, tfLabel: label });
+        stLayer = { tf, state: stState, lock: stLock };
+        check.shortTerm = { tf, direction: stState.direction, reason: stState.reason, invalidation: stState.invalidation, flip: stState.flip, lock: stLock.locked ? stLock.reason : null };
+      }
+      ownerStates.set(sym, { lt: { state, lock }, st: stLayer, levels: g.levels });
       Object.assign(check, { direction: state.direction, reason: state.reason, invalidation: state.invalidation, flip: state.flip, lock: lock.locked ? lock.reason : null });
       // A fresh flip (≤ 6 h old) is sent once. Older flips are history (e.g. the first scan after this deploys).
       const f = state.flip;
@@ -5054,8 +5083,7 @@ export async function runScanForUser(supabase: any, userId: string, opts?: { isM
     }
     // Live My Levels orders that no longer fit: switch off, swings removed, side changed, or locked by a stop-out.
     for (const o of mylLiveRows) {
-      const st = ownerStates.get(o.symbol);
-      const why = myLevelsCancelReason(o, myLevelsLive, st?.state, st?.lock);
+      const why = myLevelsOrderCancelReason(o, myLevelsLive, ownerStates.get(o.symbol));
       if (!why) continue;
       const { error: cErr } = await supabase.from("pending_orders").update({
         status: "cancelled", terminal_reason: "CANCELLED_DIRECTION_FLIP" as TerminalReason, reset_reason: "direction_flip",
@@ -6123,171 +6151,185 @@ export async function runScanForUser(supabase: any, userId: string, opts?: { isM
     };
 
     // ══ My Levels Live (Bot Config → "My Levels Live"; owner decisions 2026-12-24, _shared/myLevelsLive.ts) ═════════════
-    // On a pair with the owner's swings the owner's marks TAKE OVER: one Route 2 order at the nearest owner line on the side
-    // ownerStates says (computed above the position-cap exit), hunted on the touch and filled on the bot's 5-minute reversal;
-    // stop beyond the line + room (≥ the pair's minimum stop), target the next daily line ≥ 1.5R — both re-anchored at the
-    // fill. Risk gates enforce; the legacy strategy gates only record. No other strategy runs on the pair.
+    // On a pair with the owner's swings the owner's marks TAKE OVER. planMyLevelsOrders: one Route 2 order at the nearest
+    // owner line on the long-term side — plus, when the owner's short-term structure is AGAINST it, a short-term order on the
+    // nearest line the short-term way whose target is that long-term line. Hunted on the touch, filled on the My Levels
+    // style's reversal timeframe; stop beyond the line + room (≥ the pair's minimum stop), target re-anchored at the fill;
+    // the position gets the My Levels style's management (trade_overrides). Risk gates enforce; the legacy strategy gates
+    // only record. No other strategy runs on the pair.
     const mylPair = myLevelsLive ? ownerStates.get(pair) : undefined;
     if (mylPair) {
       cap.reached_stage = "gates";
-      const mylSkip = (status: string, why: string, extra: Record<string, unknown> = {}) => {
-        detail.status = status; detail.skipReason = why;
-        (detail as any).myLevels = { side: mylPair.state.reason, lock: mylPair.lock.locked ? mylPair.lock.reason : null, reason: why, ...extra };
-        scanDetails.push(detail);
-      };
+      const mylSides = { longTerm: mylPair.lt.state.reason, shortTerm: mylPair.st ? `${mylPair.st.tf}: ${mylPair.st.state.reason}` : null,
+        locks: [mylPair.lt.lock, mylPair.st?.lock].filter((l) => l?.locked).map((l) => l!.reason) };
+      const mylOutcomes: { role: string; status: string; reason: string; plan?: unknown; superseded?: unknown }[] = [];
       try {
         const mylSpec = SPECS[pair] || SPECS["EUR/USD"];
         const mylNow = Date.now();
         const mylH1Atr = hourlyCandles.length >= 15 ? calculateATR(hourlyCandles, 14) : null;
         const mylMinStop = resolveStaticFloorPips(pairConfig, pair) * mylSpec.pipSize;
+        const mylSettings = resolveMyLevelsSettings((config as any).__rawConfigJson ?? null);
         const { data: mylOpen, error: mylOpenErr } = await supabase.from("pending_orders").select("order_id,entry_price,direction,entry_zone_type,status")
           .eq("user_id", userId).eq("bot_id", BOT_ID).eq("symbol", pair).in("status", ["pending", "awaiting_confirmation"]);
         if (mylOpenErr) throw new Error(`orders: ${mylOpenErr.message}`);
         const mylMine = (mylOpen ?? []).filter((o: any) => isMyLevelsOrder(o));
-        const mylCurrent = mylMine.find((o: any) => o.direction === mylPair.state.direction);
-        const plan = planMyLevelsOrder({
-          state: mylPair.state, lock: mylPair.lock, levels: mylPair.levels, lastPrice: analysis.lastPrice, h1Atr: mylH1Atr, minStop: mylMinStop,
-          currentLine: mylCurrent ? Number(mylCurrent.entry_price) : null,
+        const mylCurrent = (role: "lt" | "st") => mylMine.find((o: any) => myLevelsRole(o) === role);
+        const { plans, skipped } = planMyLevelsOrders({
+          pair: mylPair, lastPrice: analysis.lastPrice, h1Atr: mylH1Atr, minStop: mylMinStop,
+          currentLines: { lt: mylCurrent("lt") ? Number(mylCurrent("lt").entry_price) : null, st: mylCurrent("st") ? Number(mylCurrent("st").entry_price) : null },
         });
-        if (!plan.ok) { mylSkip(plan.status, plan.reason); continue; }
-        if (isPaused) { mylSkip("paused", "My Levels: account paused / entries locked"); continue; }
-        if (mylSpec.type !== "crypto" && !fxOpenAt(mylNow)) { mylSkip("my_levels_no_order", "My Levels: FX closed"); continue; }
-        const same = mylMine.find((o: any) => o.direction === plan.direction && Math.abs(Number(o.entry_price) - plan.line) <= mylSpec.pipSize * 0.5);
-        if (same) { mylSkip("my_levels_order_kept", `My Levels: order ${same.order_id} (${same.status}) already at your ${plan.timeframe === "1d" ? "daily" : "4H"} line ${plan.line}`, { plan }); continue; }
-        const hunting = mylMine.find((o: any) => o.status === "awaiting_confirmation");
-        if (hunting) { mylSkip("my_levels_hunting", `My Levels: order ${hunting.order_id} touched its line ${hunting.entry_price} — waiting for the 5-minute reversal`, { plan }); continue; }
-        const mylGates = (await runSafetyGates(
-          supabase, userId, pair, plan.direction, analysis, pairConfig, account, openPosArr, dailyCandles.length >= 10 ? dailyCandles : null,
-          rateMap, null, null, propFirmGateResult?.enabled || false,
-        )).map((g: any) => {
-          const k = gateKeyOf(g);
-          if (!k || !V3_LOGGED_ONLY_GATE_IDS.has(k)) return g;
-          return g.passed ? { ...g, loggedOnly: true, wouldBlock: false } : { ...g, passed: true, loggedOnly: true, wouldBlock: true, reason: `[My Levels: recorded only] ${g.reason}` };
-        });
-        const mylBlocking = mylGates.filter((g: any) => !g.passed);
-        const mylCfg = (config as any).__configVersion as string | null;
-        if (mylBlocking.length) { mylSkip("risk_blocked", `My Levels: ${mylBlocking.map((g: any) => g.reason).join("; ")}`, { plan }); continue; }
-        if (propFirmGateResult.enabled && !propFirmGateResult.allowed) { mylSkip("risk_blocked", `My Levels: risk profile — ${propFirmGateResult.reason}`, { plan }); continue; }
-        if (!(typeof mylCfg === "string" && /^[0-9a-f]{32}$/.test(mylCfg))) { mylSkip("attribution_invalid", "My Levels: canonical config hash unavailable", { plan }); continue; }
-        const mylGeo = shadowRoute2Geometry({
-          direction: plan.direction, limit: plan.line, lastPrice: analysis.lastPrice, h1Atr: mylH1Atr,
-          marketSL: plan.stop, tpRatio: plan.ratio, stopAnchor: "limit",
-          swingSL: plan.stop, impulseSL: null, impulseCapPips: null, minSlPips: 1e-6,
-          pipSize: mylSpec.pipSize, symbol: pair, rateMap, commissionPerLot: avgCommissionPerLot,
-          orderRRMin: simp.orderRRMin, rrGateMode: simp.rrGateMode, sizingMode: simp.sizingMode, balance,
-          riskPercent: simp.riskPercent, maxLotsPerTrade: simp.maxLotsPerTrade,
-          legacyLots: (entry: number, stop: number) => computePositionSize({
-            balance, riskPercent: pairRiskPercent, entryPrice: entry, stopLoss: stop, symbol: pair,
-            method: (pairConfig as any).positionSizingMethod || "percent_risk", fixedLotSize: (pairConfig as any).fixedLotSize,
-            atrValue: atrForConsumers, atrVolatilityMultiplier: (pairConfig as any).atrVolatilityMultiplier, rateMap, commissionPerLot: avgCommissionPerLot,
-          }).lots,
-          halveLegacy: false,
-        });
-        const mylTol = mylSpec.pipSize * 0.01;
-        if (!mylGeo.ok) {
-          const far = mylGeo.status === "zone_setup_rejected_distance";
-          mylSkip(far ? "my_levels_waiting" : mylGeo.status, far ? `My Levels: waiting — your ${plan.timeframe === "1d" ? "daily" : "4H"} line ${plan.line} is too far (${mylGeo.reason})` : `My Levels: ${mylGeo.reason}`, { plan });
-          continue;
-        }
-        if (Math.abs(mylGeo.stop - plan.stop) > mylTol || Math.abs(mylGeo.target - plan.target) > mylTol) { mylSkip("geometry_mismatch", `My Levels: Route 2 stop/target ${mylGeo.stop}/${mylGeo.target} ≠ plan ${plan.stop}/${plan.target}`, { plan }); continue; }
-        const mylPlacedAt = new Date(mylNow).toISOString();
-        const mylExpiresAt = new Date(mylNow + MYL_ORDER_TTL_MS).toISOString();
-        const mylZoneType = `${MYL_ZONE_PREFIX}-${plan.timeframe}`;
-        const mylTelem = buildRoute2OrderTelemetry({
-          zoneId: route2ZoneId(pair, plan.timeframe, plan.direction, plan.zoneHigh, plan.zoneLow), zoneTimeframe: plan.timeframe, zoneCreatedAt: null,
-          pendingCreatedAt: mylPlacedAt, entrySource: "zoneMid", pendingEntryPrice: plan.line, currentPriceAtCreation: analysis.lastPrice,
-          h1Atr: mylH1Atr, distanceAtr: mylGeo.distanceAtr, initialStopLoss: mylGeo.stop, initialTakeProfit: mylGeo.target,
-          configHash: mylCfg, wouldHaveBeenRoute1: false, zoneStory: null,
-        });
-        const mylExitFlags = {
-          trailingStopEnabled: pairConfig.trailingStopEnabled, trailingStopPips: pairConfig.trailingStopPips, trailingStopActivation: pairConfig.trailingStopActivation,
-          trailingStopActivated: false, trailingStopLevel: null as number | null,
-          breakEvenEnabled: pairConfig.breakEvenEnabled, breakEvenPips: pairConfig.breakEvenPips, breakEvenOffsetPips: pairConfig.breakEvenOffsetPips, breakEvenActivated: false,
-          partialTPEnabled: pairConfig.partialTPEnabled, partialTPPercent: pairConfig.partialTPPercent, partialTPLevel: pairConfig.partialTPLevel, partialTPActivated: false,
-          maxHoldEnabled: pairConfig.maxHoldEnabled, maxHoldHours: pairConfig.maxHoldHours, tpRatio: plan.ratio,
-        };
-        const mylCtx: MyLevelsOrderCtx = {
-          line: plan.line, timeframe: plan.timeframe, room: plan.room, minStop: plan.minStop, levels: mylPair.levels,
-          side: mylPair.state.reason, lock: null,
-        };
-        const lineName = `${plan.timeframe === "1d" ? "daily" : "4H"} line ${plan.line}`;
-        const mylRoute2Stop = { ...(mylGeo.route2Stop as Record<string, unknown>), floorPips: null, source: "my_levels" };
-        const mylRow: Record<string, unknown> = {
-          user_id: userId, bot_id: BOT_ID, order_id: crypto.randomUUID().slice(0, 8), ...mylTelem,
-          symbol: pair, direction: plan.direction, order_type: "limit", entry_price: plan.line,
-          frozen_strategy_context: buildFrozenDecision({
-            route: "pending-order", balanceAtEntry: balance, riskPercent: pairRiskPercent, sizeLots: mylGeo.size, entryPrice: plan.line,
-            stopAtEntry: mylGeo.stop, pipSize: mylSpec.pipSize, slFloor: null, sizing: { mode: simp.sizingMode, plannedSizing: mylGeo.plannedSizing },
-            tradingStyle: config.tradingStyle?.mode ?? null, leg: null,
-          }),
-          current_price: analysis.lastPrice, stop_loss: mylGeo.stop, take_profit: mylGeo.target, size: mylGeo.size,
-          entry_zone_type: mylZoneType, entry_zone_low: plan.zoneLow, entry_zone_high: plan.zoneHigh,
-          refined_zone_low: plan.zoneLow, refined_zone_high: plan.zoneHigh, status: "pending",
-          expiry_minutes: Math.round(MYL_ORDER_TTL_MS / 60_000), expires_at: mylExpiresAt,
-          signal_reason: JSON.stringify({ bot: BOT_ID, summary: `My Levels — ${plan.direction === "short" ? "sell" : "buy"} your ${lineName} on the 5-minute reversal (${mylPair.state.reason}); target ${plan.targetWhy}`,
-            myLevels: mylCtx, gates: mylGates, originalSL: mylGeo.stop, originalTP: mylGeo.target, exitFlags: mylExitFlags }),
-          setup_type: "my_levels", setup_confidence: null,
-          exit_flags: mylExitFlags, placed_at: mylPlacedAt,
-          dry_run: dryRunActive, dry_run_context: dryRunActive ? { switches: simp, myLevels: mylCtx, orderRR: mylGeo.orderRR, route2Stop: mylRoute2Stop, plannedSizing: mylGeo.plannedSizing } : null,
-          config_hash: mylCfg,
-        };
-        const pfDecision = propFirmGateResult.decision;
-        const mylAttr = buildAttribution({
-          signalId: crypto.randomUUID(), decisionId: cap.id as string, scanCycleId, userId, botId: BOT_ID,
-          symbol: pair, direction: plan.direction, dryRun: dryRunActive, decisionAt: mylPlacedAt, configVersion: mylCfg,
-          strategyVersion: String((mylTelem as any).strategy_version ?? "unknown"), switches: simp, legacyRiskPercent: pairConfig.riskPerTrade,
-          management: { breakEvenEnabled: pairConfig.breakEvenEnabled, trailingStopEnabled: pairConfig.trailingStopEnabled,
-            partialTPEnabled: pairConfig.partialTPEnabled, maxHoldEnabled: pairConfig.maxHoldEnabled, maxHoldHours: pairConfig.maxHoldHours },
-          caps: resolvePositionCaps((pairConfig as any).__rawConfigJson, "placement", pairConfig), impulseSlCapMultiplier: pairConfig.impulseSlCapMultiplier,
-          riskProfileVersion: propFirmGateResult.enabled ? (propFirmGateResult.profileVersion ?? null) : null,
-          entrySource: "zoneMid", izGateMode: "hard", gamePlanEnabled: (config as any).gamePlanEnabled !== false,
-          gamePlanContext: (pairConfig as any)._gamePlanContext ?? null, directionVerdict: null,
-          impulse: { hasZone: true, selectedTF: plan.timeframe, impulse: null, bestZone: { type: mylZoneType, low: plan.zoneLow, high: plan.zoneHigh } },
-          obFvgZone: null, unifiedDetected: null, unifiedComparison: null,
-          factors: analysis.factors ?? null,
-          gates: mylGates as any, ictFvgGate: null, orderRR: mylGeo.orderRR as any, loggedOnlyWouldBlock: mylGates.filter((g: any) => g.wouldBlock).map((g: any) => ({ gateId: gateKeyOf(g) ?? "unclassified", reason: String(g.reason) })),
-          tpSmallGate: null,
-          riskGate: propFirmGateResult.enabled ? {
-            enabled: true, allowed: propFirmGateResult.allowed, reason: propFirmGateResult.reason,
-            severity: pfDecision?.severity ?? null, trading_day: propFirmGateResult.tradingDay ?? null,
-            day_start_balance: pfDecision?.dayStartBalance ?? null, equity: pfDecision?.equity ?? null,
-            daily_loss_usd: pfDecision?.dailyLossUsd ?? null, thresholds: pfDecision?.thresholds ?? null,
-          } : { enabled: false, allowed: true, reason: "no active risk profile" },
-          zoneId: (mylTelem as any).zone_id ?? null, entryDepth: null,
-          limitPrice: plan.line, stopPrice: mylGeo.stop, targetPrice: mylGeo.target, pipSize: mylSpec.pipSize,
-          route2Stop: mylRoute2Stop as any, plannedSizing: mylGeo.plannedSizing as any, balance, expiresAt: mylExpiresAt,
-        });
-        // The owner's marks take over the pair: every other UNTOUCHED order on it goes (an older My Levels line, legacy,
-        // Breaker, V3, Scalper15). Touched orders of other strategies are left to their own hunt.
-        const mylSupersede = (mylOpen ?? []).filter((o: any) => o.status === "pending")
-          .map((o: any) => ({ order_id: o.order_id, cancel_reason: isMyLevelsOrder(o) ? `My Levels: moved to your ${lineName}` : "My Levels: your marks took over this pair" }));
-        const mylPlacement = await placeRoute2Order(supabase, { attribution: mylAttr, order: mylRow, supersede: mylSupersede });
-        if (mylPlacement.outcome === "placed") {
-          detail.status = "my_levels_order_placed";
-          detail.reason = `My Levels: ${plan.direction.toUpperCase()} at your ${lineName} on the 5-minute reversal · SL ${mylGeo.stop} · TP ${mylGeo.target} (${plan.targetWhy}) · ${mylGeo.size} lots`;
-          (detail as any).myLevels = { side: mylPair.state.reason, plan, superseded: mylPlacement.superseded };
-          console.log(`[my-levels] ${pair} ${detail.reason}`);
-          if (!dryRunActive && telegramChatIds.length > 0 && shouldNotify("zone_setup_active")) {
-            const msg = `📏 <b>My Levels order ACTIVE</b>\n\n<b>Symbol:</b> ${pair}\n<b>Direction:</b> ${plan.direction.toUpperCase()}\n<b>Your line:</b> ${lineName}\n<b>Entry:</b> on the 5-minute reversal after the touch\n<b>SL:</b> ${mylGeo.stop} (re-set from the fill price)\n<b>TP:</b> ${mylGeo.target} — ${plan.targetWhy}\n<b>Why:</b> ${mylPair.state.reason}`;
-            await Promise.all(telegramChatIds.map(async (chatId: string) => {
-              try {
-                await fetch(`${Deno.env.get("SUPABASE_URL")}/functions/v1/telegram-notify`, {
-                  method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")}` },
-                  body: JSON.stringify({ chat_id: chatId, message: msg }),
-                });
-              } catch (e: any) { console.warn(`Telegram notify failed [${chatId}]:`, e?.message); }
-            }));
+        for (const sk of skipped) mylOutcomes.push(sk);
+        const placedNow: string[] = [];
+        for (const plan of plans) {
+          const out = (status: string, reason: string, extra: Record<string, unknown> = {}) => { mylOutcomes.push({ role: plan.role, status, reason, plan, ...extra }); };
+          const roleName = plan.role === "st" ? `short-term ${mylPair.st?.tf}` : "long-term";
+          const lineName = `${plan.timeframe === "1d" ? "daily" : "4H"} line ${plan.line}`;
+          if (isPaused) { out("paused", "My Levels: account paused / entries locked"); continue; }
+          if (mylSpec.type !== "crypto" && !fxOpenAt(mylNow)) { out("my_levels_no_order", "My Levels: FX closed"); continue; }
+          const mineRole = mylMine.filter((o: any) => myLevelsRole(o) === plan.role);
+          const same = mineRole.find((o: any) => o.direction === plan.direction && Math.abs(Number(o.entry_price) - plan.line) <= mylSpec.pipSize * 0.5);
+          if (same) { out("my_levels_order_kept", `My Levels (${roleName}): order ${same.order_id} (${same.status}) already at your ${lineName}`); continue; }
+          const hunting = mineRole.find((o: any) => o.status === "awaiting_confirmation");
+          if (hunting) { out("my_levels_hunting", `My Levels (${roleName}): order ${hunting.order_id} touched its line ${hunting.entry_price} — waiting for the ${mylSettings.confirmTf} reversal`); continue; }
+          const mylGates = (await runSafetyGates(
+            supabase, userId, pair, plan.direction, analysis, pairConfig, account, openPosArr, dailyCandles.length >= 10 ? dailyCandles : null,
+            rateMap, null, null, propFirmGateResult?.enabled || false,
+          )).map((g: any) => {
+            const k = gateKeyOf(g);
+            if (!k || !V3_LOGGED_ONLY_GATE_IDS.has(k)) return g;
+            return g.passed ? { ...g, loggedOnly: true, wouldBlock: false } : { ...g, passed: true, loggedOnly: true, wouldBlock: true, reason: `[My Levels: recorded only] ${g.reason}` };
+          });
+          const mylBlocking = mylGates.filter((g: any) => !g.passed);
+          const mylCfg = (config as any).__configVersion as string | null;
+          if (mylBlocking.length) { out("risk_blocked", `My Levels: ${mylBlocking.map((g: any) => g.reason).join("; ")}`); continue; }
+          if (propFirmGateResult.enabled && !propFirmGateResult.allowed) { out("risk_blocked", `My Levels: risk profile — ${propFirmGateResult.reason}`); continue; }
+          if (!(typeof mylCfg === "string" && /^[0-9a-f]{32}$/.test(mylCfg))) { out("attribution_invalid", "My Levels: canonical config hash unavailable"); continue; }
+          const mylGeo = shadowRoute2Geometry({
+            direction: plan.direction, limit: plan.line, lastPrice: analysis.lastPrice, h1Atr: mylH1Atr,
+            marketSL: plan.stop, tpRatio: plan.ratio, stopAnchor: "limit",
+            swingSL: plan.stop, impulseSL: null, impulseCapPips: null, minSlPips: 1e-6,
+            pipSize: mylSpec.pipSize, symbol: pair, rateMap, commissionPerLot: avgCommissionPerLot,
+            orderRRMin: simp.orderRRMin, rrGateMode: simp.rrGateMode, sizingMode: simp.sizingMode, balance,
+            riskPercent: simp.riskPercent, maxLotsPerTrade: simp.maxLotsPerTrade,
+            legacyLots: (entry: number, stop: number) => computePositionSize({
+              balance, riskPercent: pairRiskPercent, entryPrice: entry, stopLoss: stop, symbol: pair,
+              method: (pairConfig as any).positionSizingMethod || "percent_risk", fixedLotSize: (pairConfig as any).fixedLotSize,
+              atrValue: atrForConsumers, atrVolatilityMultiplier: (pairConfig as any).atrVolatilityMultiplier, rateMap, commissionPerLot: avgCommissionPerLot,
+            }).lots,
+            halveLegacy: false,
+          });
+          const mylTol = mylSpec.pipSize * 0.01;
+          if (!mylGeo.ok) {
+            const far = mylGeo.status === "zone_setup_rejected_distance";
+            out(far ? "my_levels_waiting" : mylGeo.status, far ? `My Levels (${roleName}): waiting — your ${lineName} is too far (${mylGeo.reason})` : `My Levels: ${mylGeo.reason}`);
+            continue;
           }
-        } else {
-          detail.status = `my_levels_${mylPlacement.outcome}`;
-          detail.skipReason = `My Levels: order not placed — ${mylPlacement.code}: ${mylPlacement.error ?? ""}`;
-          console.warn(`[my-levels] ${pair} ${detail.skipReason}`);
+          if (Math.abs(mylGeo.stop - plan.stop) > mylTol || Math.abs(mylGeo.target - plan.target) > mylTol) { out("geometry_mismatch", `My Levels: Route 2 stop/target ${mylGeo.stop}/${mylGeo.target} ≠ plan ${plan.stop}/${plan.target}`); continue; }
+          const mylPlacedAt = new Date(mylNow).toISOString();
+          const mylExpiresAt = new Date(mylNow + MYL_ORDER_TTL_MS).toISOString();
+          const mylZoneType = myLevelsZoneType(plan.role, plan.timeframe);
+          const mylTelem = buildRoute2OrderTelemetry({
+            zoneId: route2ZoneId(pair, plan.timeframe, plan.direction, plan.zoneHigh, plan.zoneLow), zoneTimeframe: plan.timeframe, zoneCreatedAt: null,
+            pendingCreatedAt: mylPlacedAt, entrySource: "zoneMid", pendingEntryPrice: plan.line, currentPriceAtCreation: analysis.lastPrice,
+            h1Atr: mylH1Atr, distanceAtr: mylGeo.distanceAtr, initialStopLoss: mylGeo.stop, initialTakeProfit: mylGeo.target,
+            configHash: mylCfg, wouldHaveBeenRoute1: false, zoneStory: null,
+          });
+          // The My Levels style's own management (all off by default) — also written onto the position at the fill (trade_overrides).
+          const mylExitFlags = {
+            trailingStopEnabled: mylSettings.trailing, trailingStopPips: pairConfig.trailingStopPips, trailingStopActivation: pairConfig.trailingStopActivation,
+            trailingStopActivated: false, trailingStopLevel: null as number | null,
+            breakEvenEnabled: mylSettings.breakEven, breakEvenPips: pairConfig.breakEvenPips, breakEvenOffsetPips: pairConfig.breakEvenOffsetPips, breakEvenActivated: false,
+            partialTPEnabled: mylSettings.partialTP, partialTPPercent: pairConfig.partialTPPercent, partialTPLevel: pairConfig.partialTPLevel, partialTPActivated: false,
+            maxHoldEnabled: mylSettings.maxHoldHours > 0, maxHoldHours: mylSettings.maxHoldHours, tpRatio: plan.ratio,
+          };
+          const sideReason = plan.role === "st" ? (mylPair.st?.state.reason ?? "") : mylPair.lt.state.reason;
+          const mylCtx: MyLevelsOrderCtx = {
+            line: plan.line, timeframe: plan.timeframe, room: plan.room, minStop: plan.minStop, levels: mylPair.levels,
+            side: sideReason, lock: null, role: plan.role, confirmTf: mylSettings.confirmTf, fixedTarget: plan.fixedTarget, management: mylSettings,
+          };
+          const mylRoute2Stop = { ...(mylGeo.route2Stop as Record<string, unknown>), floorPips: null, source: "my_levels" };
+          const mylRow: Record<string, unknown> = {
+            user_id: userId, bot_id: BOT_ID, order_id: crypto.randomUUID().slice(0, 8), ...mylTelem,
+            symbol: pair, direction: plan.direction, order_type: "limit", entry_price: plan.line,
+            frozen_strategy_context: buildFrozenDecision({
+              route: "pending-order", balanceAtEntry: balance, riskPercent: pairRiskPercent, sizeLots: mylGeo.size, entryPrice: plan.line,
+              stopAtEntry: mylGeo.stop, pipSize: mylSpec.pipSize, slFloor: null, sizing: { mode: simp.sizingMode, plannedSizing: mylGeo.plannedSizing },
+              tradingStyle: config.tradingStyle?.mode ?? null, leg: null,
+            }),
+            current_price: analysis.lastPrice, stop_loss: mylGeo.stop, take_profit: mylGeo.target, size: mylGeo.size,
+            entry_zone_type: mylZoneType, entry_zone_low: plan.zoneLow, entry_zone_high: plan.zoneHigh,
+            refined_zone_low: plan.zoneLow, refined_zone_high: plan.zoneHigh, status: "pending",
+            expiry_minutes: Math.round(MYL_ORDER_TTL_MS / 60_000), expires_at: mylExpiresAt,
+            signal_reason: JSON.stringify({ bot: BOT_ID, summary: `My Levels (${roleName}) — ${plan.direction === "short" ? "sell" : "buy"} your ${lineName} on the ${mylSettings.confirmTf} reversal (${sideReason}); target ${plan.targetWhy}`,
+              myLevels: mylCtx, gates: mylGates, originalSL: mylGeo.stop, originalTP: mylGeo.target, exitFlags: mylExitFlags }),
+            setup_type: "my_levels", setup_confidence: null,
+            exit_flags: mylExitFlags, placed_at: mylPlacedAt,
+            dry_run: dryRunActive, dry_run_context: dryRunActive ? { switches: simp, myLevels: mylCtx, orderRR: mylGeo.orderRR, route2Stop: mylRoute2Stop, plannedSizing: mylGeo.plannedSizing } : null,
+            config_hash: mylCfg,
+          };
+          const pfDecision = propFirmGateResult.decision;
+          const mylAttr = buildAttribution({
+            signalId: crypto.randomUUID(), decisionId: cap.id as string, scanCycleId, userId, botId: BOT_ID,
+            symbol: pair, direction: plan.direction, dryRun: dryRunActive, decisionAt: mylPlacedAt, configVersion: mylCfg,
+            strategyVersion: String((mylTelem as any).strategy_version ?? "unknown"), switches: simp, legacyRiskPercent: pairConfig.riskPerTrade,
+            management: { breakEvenEnabled: mylSettings.breakEven, trailingStopEnabled: mylSettings.trailing,
+              partialTPEnabled: mylSettings.partialTP, maxHoldEnabled: mylSettings.maxHoldHours > 0, maxHoldHours: mylSettings.maxHoldHours },
+            caps: resolvePositionCaps((pairConfig as any).__rawConfigJson, "placement", pairConfig), impulseSlCapMultiplier: pairConfig.impulseSlCapMultiplier,
+            riskProfileVersion: propFirmGateResult.enabled ? (propFirmGateResult.profileVersion ?? null) : null,
+            entrySource: "zoneMid", izGateMode: "hard", gamePlanEnabled: (config as any).gamePlanEnabled !== false,
+            gamePlanContext: (pairConfig as any)._gamePlanContext ?? null, directionVerdict: null,
+            impulse: { hasZone: true, selectedTF: plan.timeframe, impulse: null, bestZone: { type: mylZoneType, low: plan.zoneLow, high: plan.zoneHigh } },
+            obFvgZone: null, unifiedDetected: null, unifiedComparison: null,
+            factors: analysis.factors ?? null,
+            gates: mylGates as any, ictFvgGate: null, orderRR: mylGeo.orderRR as any, loggedOnlyWouldBlock: mylGates.filter((g: any) => g.wouldBlock).map((g: any) => ({ gateId: gateKeyOf(g) ?? "unclassified", reason: String(g.reason) })),
+            tpSmallGate: null,
+            riskGate: propFirmGateResult.enabled ? {
+              enabled: true, allowed: propFirmGateResult.allowed, reason: propFirmGateResult.reason,
+              severity: pfDecision?.severity ?? null, trading_day: propFirmGateResult.tradingDay ?? null,
+              day_start_balance: pfDecision?.dayStartBalance ?? null, equity: pfDecision?.equity ?? null,
+              daily_loss_usd: pfDecision?.dailyLossUsd ?? null, thresholds: pfDecision?.thresholds ?? null,
+            } : { enabled: false, allowed: true, reason: "no active risk profile" },
+            zoneId: (mylTelem as any).zone_id ?? null, entryDepth: null,
+            limitPrice: plan.line, stopPrice: mylGeo.stop, targetPrice: mylGeo.target, pipSize: mylSpec.pipSize,
+            route2Stop: mylRoute2Stop as any, plannedSizing: mylGeo.plannedSizing as any, balance, expiresAt: mylExpiresAt,
+          });
+          // The owner's marks take over the pair: every other UNTOUCHED order on it goes (this role's older My Levels line,
+          // legacy, Breaker, V3, Scalper15) — never the other My Levels role's order, nor one placed this scan.
+          const mylSupersede = (mylOpen ?? []).filter((o: any) => o.status === "pending" && !placedNow.includes(o.order_id) && !(isMyLevelsOrder(o) && myLevelsRole(o) !== plan.role))
+            .map((o: any) => ({ order_id: o.order_id, cancel_reason: isMyLevelsOrder(o) ? `My Levels: moved to your ${lineName}` : "My Levels: your marks took over this pair" }));
+          const mylPlacement = await placeRoute2Order(supabase, { attribution: mylAttr, order: mylRow, supersede: mylSupersede });
+          if (mylPlacement.outcome === "placed") {
+            placedNow.push(String(mylRow.order_id));
+            const msgReason = `My Levels (${roleName}): ${plan.direction.toUpperCase()} at your ${lineName} on the ${mylSettings.confirmTf} reversal · SL ${mylGeo.stop} · TP ${mylGeo.target} (${plan.targetWhy}) · ${mylGeo.size} lots`;
+            out("my_levels_order_placed", msgReason, { superseded: mylPlacement.superseded });
+            console.log(`[my-levels] ${pair} ${msgReason}`);
+            if (!dryRunActive && telegramChatIds.length > 0 && shouldNotify("zone_setup_active")) {
+              const msg = `📏 <b>My Levels order ACTIVE${plan.role === "st" ? " — short-term" : ""}</b>\n\n<b>Symbol:</b> ${pair}\n<b>Direction:</b> ${plan.direction.toUpperCase()}\n<b>Your line:</b> ${lineName}\n<b>Entry:</b> on the ${mylSettings.confirmTf} reversal after the touch\n<b>SL:</b> ${mylGeo.stop} (re-set from the fill price)\n<b>TP:</b> ${mylGeo.target} — ${plan.targetWhy}\n<b>Why:</b> ${sideReason}`;
+              await Promise.all(telegramChatIds.map(async (chatId: string) => {
+                try {
+                  await fetch(`${Deno.env.get("SUPABASE_URL")}/functions/v1/telegram-notify`, {
+                    method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")}` },
+                    body: JSON.stringify({ chat_id: chatId, message: msg }),
+                  });
+                } catch (e: any) { console.warn(`Telegram notify failed [${chatId}]:`, e?.message); }
+              }));
+            }
+          } else {
+            out(`my_levels_${mylPlacement.outcome}`, `My Levels: order not placed — ${mylPlacement.code}: ${mylPlacement.error ?? ""}`);
+            console.warn(`[my-levels] ${pair} order not placed — ${mylPlacement.code}: ${mylPlacement.error ?? ""}`);
+          }
         }
-        scanDetails.push(detail);
       } catch (e: any) {
-        mylSkip("my_levels_error", `My Levels: ${e?.message ?? e}`);
+        mylOutcomes.push({ role: "-", status: "my_levels_error", reason: `My Levels: ${e?.message ?? e}` });
         console.warn(`[my-levels] ${pair} ${e?.message ?? e}`);
       }
+      // One decision row per pair: a placement wins the headline; otherwise the first reason.
+      const headline = mylOutcomes.find((o) => o.status === "my_levels_order_placed") ?? mylOutcomes[0] ?? { status: "my_levels_no_order", reason: "My Levels: nothing to do" };
+      detail.status = headline.status;
+      if (headline.status === "my_levels_order_placed") detail.reason = mylOutcomes.filter((o) => o.status === "my_levels_order_placed").map((o) => o.reason).join(" | ");
+      else detail.skipReason = mylOutcomes.map((o) => o.reason).join(" | ");
+      (detail as any).myLevels = { ...mylSides, outcomes: mylOutcomes };
+      scanDetails.push(detail);
       continue;
     }
 

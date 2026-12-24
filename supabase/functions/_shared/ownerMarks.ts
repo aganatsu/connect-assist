@@ -17,7 +17,14 @@ export type SwingLabel = "HH" | "HL" | "LH" | "LL" | "H" | "L";
 export const SWING_LABELS: readonly SwingLabel[] = ["HH", "HL", "LH", "LL", "H", "L"];
 
 export interface OwnerLevel { id?: string; symbol: string; timeframe: LevelTf; price: number; status?: "active" | "dead" }
-export interface OwnerSwing { id?: string; symbol: string; barTime: string; price: number; label: SwingLabel }
+/** Timeframes the owner marks swings on (2026-12-24): 1H = the long-term structure; 30m / 15m / 10m / 5m = short-term. */
+export type SwingTf = "1h" | "30m" | "15m" | "10m" | "5m";
+export const SWING_TIMEFRAMES: readonly SwingTf[] = ["1h", "30m", "15m", "10m", "5m"];
+export const SWING_TF_MINUTES: Record<SwingTf, number> = { "1h": 60, "30m": 30, "15m": 15, "10m": 10, "5m": 5 };
+export const SWING_TF_LABEL: Record<SwingTf, string> = { "1h": "1H", "30m": "30m", "15m": "15m", "10m": "10m", "5m": "5m" };
+export interface OwnerSwing { id?: string; symbol: string; barTime: string; price: number; label: SwingLabel; /** absent = "1h" */ timeframe?: SwingTf }
+export const swingTf = (w: { timeframe?: SwingTf | string | null }): SwingTf =>
+  (SWING_TIMEFRAMES as readonly string[]).includes(String(w.timeframe)) ? (w.timeframe as SwingTf) : "1h";
 
 /** Owner's colours: daily red, 4H dark green. */
 export const OWNER_LEVEL_COLOR: Record<LevelTf, string> = { "1d": "#ef4444", "4h": "#15803d" };
@@ -163,7 +170,8 @@ const isStructural = (w: OwnerSwing) => w.label !== "H" && w.label !== "L";
 const fmtUtc = (ms: number) => new Date(ms).toISOString().slice(5, 16).replace("T", " ");
 
 /** Rules 1–2: the side the bot trades now, from the owner's swings and the CLOSED 1H candles (oldest first). */
-export function ownerTradeState(swings: OwnerSwing[], closed1h: Bar1h[]): OwnerTradeState {
+export function ownerTradeState(swings: OwnerSwing[], closed1h: Bar1h[], opts: { tfLabel?: string } = {}): OwnerTradeState {
+  const tfl = opts.tfLabel ?? "1H";
   const structural = [...swings].filter(isStructural).sort((a, b) => Date.parse(a.barTime) - Date.parse(b.barTime));
   // The newest set of swings that gives a clear side (later swings may be mixed while price works out a flip).
   let base: OwnerDirection | null = null, baseEnd = 0;
@@ -189,7 +197,7 @@ export function ownerTradeState(swings: OwnerSwing[], closed1h: Bar1h[]): OwnerT
     const level = to === "long" ? Math.min(...seg.map((b) => b.low)) : Math.max(...seg.map((b) => b.high));
     flip = { at: brk.time, from: dir, to, close: brk.close, level };
     const what = flip.from === "short" ? (guard === 0 ? "your LH" : "the flip level") : (guard === 0 ? "your HL" : "the flip level");
-    reason = `1H close ${brk.close} ${to === "long" ? "above" : "below"} ${what} ${inval} (${fmtUtc(brk.time)} UTC) → ${to === "long" ? "longs" : "shorts"}; flips back on a 1H close ${to === "long" ? "below" : "above"} ${level}`;
+    reason = `${tfl} close ${brk.close} ${to === "long" ? "above" : "below"} ${what} ${inval} (${fmtUtc(brk.time)} UTC) → ${to === "long" ? "longs" : "shorts"}; flips back on a ${tfl} close ${to === "long" ? "below" : "above"} ${level}`;
     dir = to; inval = level; since = brk.time; refT = brk.time;
   }
   return { direction: dir, reason, invalidation: inval, since, flip };
@@ -199,7 +207,10 @@ export interface OwnerClosedTrade { direction: "long" | "short"; closedAt: numbe
 export interface OwnerLock { locked: boolean; reason: string; stoppedAt: number | null; level: number | null }
 
 /** Rule 3: is the current side locked by a recent stop-out? `trades` = the bot's closed My Levels trades on the pair. */
-export function ownerLock(state: OwnerTradeState, swings: OwnerSwing[], closed1h: Bar1h[], trades: OwnerClosedTrade[]): OwnerLock {
+export function ownerLock(
+  state: OwnerTradeState, swings: OwnerSwing[], closed1h: Bar1h[], trades: OwnerClosedTrade[], opts: { barMs?: number; tfLabel?: string } = {},
+): OwnerLock {
+  const barMs = opts.barMs ?? 3_600_000, tfl = opts.tfLabel ?? "1H";
   const none = (reason: string): OwnerLock => ({ locked: false, reason, stoppedAt: null, level: null });
   if (!state.direction) return none("no side");
   const last = [...trades].filter((t) => t.direction === state.direction).sort((a, b) => b.closedAt - a.closedAt)[0];
@@ -220,11 +231,11 @@ export function ownerLock(state: OwnerTradeState, swings: OwnerSwing[], closed1h
   const pts = [...leg.map((b) => (short ? b.low : b.high)), ...(anchor ? [anchor.price] : [])];
   if (!pts.length) return none("no 1H candles for the leg");
   const level = short ? Math.min(...pts) : Math.max(...pts);
-  const brk = closed1h.find((b) => b.time + 3_600_000 > t && (short ? b.close < level : b.close > level));
-  if (brk) return none(`1H close ${brk.close} ${short ? "below" : "above"} the leg's ${short ? "low" : "high"} ${level} after the stop-out`);
+  const brk = closed1h.find((b) => b.time + barMs > t && (short ? b.close < level : b.close > level));
+  if (brk) return none(`${tfl} close ${brk.close} ${short ? "below" : "above"} the leg's ${short ? "low" : "high"} ${level} after the stop-out`);
   return {
     locked: true, stoppedAt: t, level,
-    reason: `stopped out ${fmtUtc(t)} UTC → no more ${short ? "shorts" : "longs"} until a 1H close ${short ? "below" : "above"} ${level}, a new swing you mark, or the side flips`,
+    reason: `stopped out ${fmtUtc(t)} UTC → no more ${short ? "shorts" : "longs"} until a ${tfl} close ${short ? "below" : "above"} ${level}, a new swing you mark, or the side flips`,
   };
 }
 
@@ -250,4 +261,30 @@ export function ownerTarget(levels: OwnerLevelLike[], direction: "long" | "short
   if (daily) return { target: daily.price, why: `next daily line ${daily.price}` };
   if (ahead[0]) return { target: ahead[0].price, why: `next ${OWNER_LEVEL_NAME[ahead[0].timeframe]} line ${ahead[0].price}` };
   return { target: short ? entry - 2 * risk : entry + 2 * risk, why: "2R (no line 1.5R away)" };
+}
+
+// ══ Two layers (owner 2026-12-24): long-term (1H) and short-term (30m / 15m / 10m / 5m) structure ═════════════════════════
+/**
+ * The owner's swings split by layer: long-term = 1H; short-term = ONE lower timeframe — the one with the most recent swing
+ * (the structure the owner is working on now). Other lower-timeframe swings are drawings only.
+ */
+export function ownerLayers(swings: OwnerSwing[]): { lt: OwnerSwing[]; st: { tf: SwingTf; swings: OwnerSwing[] } | null } {
+  const lt = swings.filter((w) => swingTf(w) === "1h");
+  const lower = swings.filter((w) => swingTf(w) !== "1h").sort((a, b) => Date.parse(b.barTime) - Date.parse(a.barTime));
+  if (!lower.length) return { lt, st: null };
+  const tf = swingTf(lower[0]);
+  return { lt, st: { tf, swings: swings.filter((w) => swingTf(w) === tf) } };
+}
+
+/** Candles of `minutes` built from shorter candles (e.g. 10m from 5m), bucketed on UTC multiples; times in ms (bar open). */
+export function aggregateBars<T extends { time: number; open?: number; high: number; low: number; close: number }>(
+  bars: T[], minutes: number,
+): { time: number; open: number; high: number; low: number; close: number }[] {
+  const ms = minutes * 60_000, out: { time: number; open: number; high: number; low: number; close: number }[] = [];
+  for (const b of [...bars].sort((x, y) => x.time - y.time)) {
+    const t = Math.floor(b.time / ms) * ms, last = out[out.length - 1];
+    if (last && last.time === t) { last.high = Math.max(last.high, b.high); last.low = Math.min(last.low, b.low); last.close = b.close; }
+    else out.push({ time: t, open: b.open ?? b.close, high: b.high, low: b.low, close: b.close });
+  }
+  return out;
 }

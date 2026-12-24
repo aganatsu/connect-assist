@@ -2,7 +2,7 @@
  * My Levels helpers (pure): the bot's suggested 1H swings, and what the mark menu offers for a clicked candle.
  */
 import { analyzeMarketStructure } from "../../supabase/functions/_shared/smcAnalysis.ts";
-import { snapSwingPrice, SWING_LABELS, type LevelTf, type OwnerLevel, type OwnerSwing, type SwingLabel } from "../../supabase/functions/_shared/ownerMarks.ts";
+import { snapSwingPrice, SWING_LABELS, type LevelTf, type OwnerLevel, type OwnerSwing, type SwingLabel, swingTf, type SwingTf } from "../../supabase/functions/_shared/ownerMarks.ts";
 import { labelSwings } from "@/lib/botView";
 
 export interface Bar { time: number; open: number; high: number; low: number; close: number }
@@ -59,12 +59,17 @@ export interface OwnerMarks { levels: (OwnerLevel & { id: string })[]; swings: (
 export interface OwnerMarkRow { id: string; symbol: string; kind: "level" | "swing"; timeframe: string; price: number | string; label: SwingLabel | null; bar_time: string | null; status: "active" | "dead" }
 
 
+/** The swing timeframe a My Levels chart timeframe marks on (1D / 4H show lines only → null). */
+export function chartSwingTf(tf: string): SwingTf | null {
+  return ({ "1h": "1h", "30min": "30m", "15min": "15m", "10min": "10m", "5min": "5m" } as Record<string, SwingTf>)[tf] ?? null;
+}
+
 export function rowsToMarks(rows: OwnerMarkRow[]): OwnerMarks {
   const levels = rows.filter((r) => r.kind === "level")
     .map((r) => ({ id: r.id, symbol: r.symbol, timeframe: r.timeframe as LevelTf, price: Number(r.price), status: r.status }))
     .sort((a, b) => b.price - a.price);
   const swings = rows.filter((r) => r.kind === "swing" && r.bar_time && r.label)
-    .map((r) => ({ id: r.id, symbol: r.symbol, barTime: new Date(r.bar_time!).toISOString(), price: Number(r.price), label: r.label! }))
+    .map((r) => ({ id: r.id, symbol: r.symbol, barTime: new Date(r.bar_time!).toISOString(), price: Number(r.price), label: r.label!, timeframe: swingTf(r) }))
     .sort((a, b) => Date.parse(a.barTime) - Date.parse(b.barTime));
   return { levels, swings };
 }
