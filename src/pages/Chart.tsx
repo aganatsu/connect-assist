@@ -8,6 +8,11 @@ import { BotDecisionCard } from "@/components/BotDecisionCard";
 import { buildBotView, BOT_VIEW_TIMEFRAMES, type BotView } from "@/lib/botView";
 import { toChartTrades, timeframeForTrade, tradeExcursion, TRADE_TIMEFRAMES } from "@/lib/chartTrades";
 import { TradesPanel } from "@/components/TradesPanel";
+import { MyLevelsView } from "@/components/MyLevelsView";
+import { MyLevelsPanel } from "@/components/MyLevelsPanel";
+import { chartBars } from "@/components/MyLevelsChart";
+import { suggestSwings } from "@/lib/myLevels";
+import { useOwnerMarks } from "@/lib/ownerMarksApi";
 import type { OverlayLayer as SMCOverlayLayer } from "@/components/SMCChart";
 import { ChartOverlayHUD, DEFAULT_VISIBILITY, type OverlayLayer, type OverlayVisibility } from "@/components/ChartOverlayHUD";
 import { ChartContextPanel } from "@/components/ChartContextPanel";
@@ -21,6 +26,9 @@ import {
 } from "@/components/ui/accordion";
 import { TrendingUp, TrendingDown, Target, Shield, Activity, Clock, CheckCircle, XCircle, Zap, Radio, ChevronRight, PanelRightOpen, PanelRightClose, ChevronDown, ChevronUp } from "lucide-react";
 import { unifyConfluence } from "@/lib/confluenceUnify";
+
+// My Levels: daily / 4H to see the lines, 1H to mark swings.
+const MY_LEVELS_TIMEFRAMES = TIMEFRAMES.filter(t => t.value === '1day' || t.value === '4h' || t.value === '1h');
 
 // Timeframe-aware refresh intervals
 function getRefreshInterval(tf: Timeframe): number {
@@ -38,15 +46,17 @@ export default function Chart() {
   // Bot View (default): only what the SMC bot saw on its latest scan. Analysis: the chart's own engine.
   // Trades: open and recent closed trades, each with the bot's record at entry (?view=trades&trade=<id>).
   const [searchParams] = useSearchParams();
-  const [viewMode, setViewMode] = useState<'bot' | 'analysis' | 'trades'>(searchParams.get('view') === 'trades' ? 'trades' : 'bot');
+  const [viewMode, setViewMode] = useState<'bot' | 'analysis' | 'trades' | 'levels'>(
+    searchParams.get('view') === 'trades' ? 'trades' : searchParams.get('view') === 'levels' ? 'levels' : 'bot');
   const [selectedTradeId, setSelectedTradeId] = useState<string | null>(searchParams.get('trade'));
   // The "Trades" nav item links to /chart?view=trades; follow it when the page is already open.
   const viewParam = searchParams.get('view');
-  useEffect(() => { if (viewParam === 'trades') setViewMode('trades'); }, [viewParam]);
-  const switchMode = useCallback((m: 'bot' | 'analysis' | 'trades') => {
+  useEffect(() => { if (viewParam === 'trades') setViewMode('trades'); if (viewParam === 'levels') setViewMode('levels'); }, [viewParam]);
+  const switchMode = useCallback((m: 'bot' | 'analysis' | 'trades' | 'levels') => {
     setViewMode(m);
     if (m === 'bot' && !BOT_VIEW_TIMEFRAMES.some(t => t.value === selectedTimeframe)) setSelectedTimeframe('1h');
     if (m === 'trades' && !TRADE_TIMEFRAMES.some(t => t.value === selectedTimeframe)) setSelectedTimeframe('1h');
+    if (m === 'levels' && !MY_LEVELS_TIMEFRAMES.some(t => t.value === selectedTimeframe)) setSelectedTimeframe('1h');
   }, [selectedTimeframe]);
   const [panelOpen, setPanelOpen] = useState(true);
   const [panelMode, setPanelMode] = useState<'context' | 'detail'>('context');
@@ -110,6 +120,14 @@ export default function Chart() {
   });
   const candles = candleData?.candles;
   const candleSource: CandleSource = candleData?.source ?? "unknown";
+
+  // My Levels: the owner's lines and 1H swings, and the bot's swing suggestions (1H only).
+  const ownerMarksQ = useOwnerMarks(selectedSymbol, viewMode === 'levels');
+  const myLevelsSuggestions = useMemo(
+    () => (viewMode === 'levels' && selectedTimeframe === '1h' && candles?.length && ownerMarksQ.data
+      ? suggestSwings(chartBars(candles as any[], selectedSymbol), ownerMarksQ.data.swings) : []),
+    [viewMode, selectedTimeframe, candles, selectedSymbol, ownerMarksQ.data],
+  );
 
   const { data: dailyCandles } = useQuery({
     queryKey: ['chart-daily', selectedSymbol],
@@ -386,6 +404,12 @@ export default function Chart() {
     killZones: 'London 02-05 / NY 08:30-12',
   }), [activeOBs, activeFVGs, analysis, botScanSignal, pdLevels]);
 
+  const myLevelsPanel = (
+    <MyLevelsPanel symbol={selectedSymbol} marks={ownerMarksQ.data} lastPrice={quote?.price ?? (candles?.length ? (candles as any[])[candles.length - 1].close : null)}
+      suggestions={myLevelsSuggestions} is1h={selectedTimeframe === '1h'} onTimeframe1h={() => setSelectedTimeframe('1h')}
+      loading={ownerMarksQ.isLoading} error={ownerMarksQ.error ? String((ownerMarksQ.error as any)?.message ?? ownerMarksQ.error) : null} />
+  );
+
   return (
     <AppShell>
       <div className="flex flex-col lg:flex-row gap-0 h-page">
@@ -403,10 +427,12 @@ export default function Chart() {
               <button onClick={() => switchMode('trades')} className={`px-2 py-1 border-l border-border ${viewMode === 'trades' ? 'bg-primary/20 text-primary' : 'text-muted-foreground hover:text-foreground'}`} title="Your open and recent trades, with what the bot saw at entry">
                 Trades{chartTrades.some(t => t.status === 'open') ? ` · ${chartTrades.filter(t => t.status === 'open').length} open` : ''}
               </button>
+              <button onClick={() => switchMode('levels')} className={`px-2 py-1 border-l border-border ${viewMode === 'levels' ? 'bg-primary/20 text-primary' : 'text-muted-foreground hover:text-foreground'}`} title="Your own daily / 4H lines and 1H swings">My Levels</button>
             </div>
             <div className="flex gap-0.5">
               {(viewMode === 'bot' ? (BOT_VIEW_TIMEFRAMES as unknown as typeof TIMEFRAMES)
-                : viewMode === 'trades' ? (TRADE_TIMEFRAMES as unknown as typeof TIMEFRAMES) : TIMEFRAMES).map(tf => (
+                : viewMode === 'trades' ? (TRADE_TIMEFRAMES as unknown as typeof TIMEFRAMES)
+                : viewMode === 'levels' ? MY_LEVELS_TIMEFRAMES : TIMEFRAMES).map(tf => (
                 <button key={tf.value} onClick={() => setSelectedTimeframe(tf.value)}
                   className={`px-2 py-1 text-[10px] font-medium rounded transition-colors ${
                     selectedTimeframe === tf.value
@@ -436,6 +462,9 @@ export default function Chart() {
           <div className="flex-1 min-h-[250px] relative">
             {viewMode === 'bot' ? (
               <BotViewChart candles={(candles as any[]) ?? []} symbol={selectedSymbol} view={botView} loading={!candles} openTrades={openTradesHere} />
+            ) : viewMode === 'levels' ? (
+              <MyLevelsView candles={(candles as any[]) ?? []} symbol={selectedSymbol} timeframe={selectedTimeframe}
+                marks={ownerMarksQ.data} suggestions={myLevelsSuggestions} loading={!candles} />
             ) : viewMode === 'trades' ? (
               <>
                 <BotViewChart candles={(candles as any[]) ?? []} symbol={selectedSymbol} view={tradeView} loading={!candles}
@@ -478,6 +507,12 @@ export default function Chart() {
           <div className="hidden lg:flex flex-col w-80 xl:w-96 border-l border-border/50 bg-card/50">
             <div className="px-3 py-2 border-b border-border/50 text-[10px] font-bold uppercase tracking-wider text-primary">Trades</div>
             <TradesPanel trades={chartTrades} selectedId={selectedTradeId} onSelect={setSelectedTradeId} excursion={excursion} loading={paperLoading} />
+          </div>
+        )}
+        {panelOpen && viewMode === 'levels' && (
+          <div className="hidden lg:flex flex-col w-80 xl:w-96 border-l border-border/50 bg-card/50">
+            <div className="px-3 py-2 border-b border-border/50 text-[10px] font-bold uppercase tracking-wider text-primary">My Levels · {selectedSymbol}</div>
+            {myLevelsPanel}
           </div>
         )}
         {panelOpen && viewMode === 'analysis' && (
@@ -707,12 +742,13 @@ export default function Chart() {
         {mobileSheetOpen && (
           <div className="lg:hidden fixed inset-x-0 bottom-0 z-40 max-h-[60vh] bg-card border-t border-border rounded-t-xl shadow-2xl overflow-y-auto">
             <div className="sticky top-0 bg-card border-b border-border/50 px-4 py-2 flex items-center justify-between">
-              <span className="text-xs font-bold text-muted-foreground uppercase tracking-wider">{viewMode === 'bot' ? 'Bot decision' : viewMode === 'trades' ? 'Trades' : 'Analysis'}</span>
+              <span className="text-xs font-bold text-muted-foreground uppercase tracking-wider">{viewMode === 'bot' ? 'Bot decision' : viewMode === 'trades' ? 'Trades' : viewMode === 'levels' ? 'My Levels' : 'Analysis'}</span>
               <button onClick={() => setMobileSheetOpen(false)} className="text-muted-foreground hover:text-foreground">
                 <ChevronDown className="h-4 w-4" />
               </button>
             </div>
-            {viewMode === 'trades' ? <TradesPanel trades={chartTrades} selectedId={selectedTradeId} onSelect={setSelectedTradeId} excursion={excursion} loading={paperLoading} />
+            {viewMode === 'levels' ? myLevelsPanel
+            : viewMode === 'trades' ? <TradesPanel trades={chartTrades} selectedId={selectedTradeId} onSelect={setSelectedTradeId} excursion={excursion} loading={paperLoading} />
             : viewMode === 'bot' ? <BotDecisionCard view={botView} symbol={selectedSymbol} scannedPairs={scannedPairs} onPickPair={pickSymbol} loading={botScanLoading} error={botScanError ? String((botScanError as any)?.message ?? botScanError) : null} /> : <ChartContextPanel
               analysis={analysis}
               unified={unified}
