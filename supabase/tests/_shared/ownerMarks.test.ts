@@ -45,17 +45,28 @@ Deno.test("level role is its side of price", () => {
 });
 
 Deno.test("H / L — the owner's turn sequences (2026-12-24)", () => {
-  // Downtrend → turn → new uptrend
+  // Downtrend → an H ABOVE the last LH (broke it) → no trade → H + HL = longs
   assertEquals(directionFromSwings([sw(1, "LH", 120), sw(2, "LL", 100)]).direction, "short");
   const turn = directionFromSwings([sw(1, "LH", 120), sw(2, "LL", 100), sw(3, "H", 125)]);
-  assertEquals([turn.direction, turn.reason], [null, "H + LL → mixed, no trade (downtrend in doubt — waiting for your HL)"]);
+  assertEquals([turn.direction, turn.reason], [null, "H (reads as HH) + LL → mixed, no trade (downtrend broken — waiting for your HL)"]);
   const newUp = directionFromSwings([sw(1, "LH", 120), sw(2, "LL", 100), sw(3, "H", 125), sw(4, "HL", 108)]);
-  assertEquals([newUp.direction, newUp.invalidation, newUp.reason], ["long", 108, "H + HL → longs only"]);
+  assertEquals([newUp.direction, newUp.invalidation, newUp.reason], ["long", 108, "H (reads as HH) + HL → longs only"]);
   assertEquals(directionFromSwings([sw(3, "H", 125), sw(4, "HL", 108), sw(5, "HH", 130), sw(6, "HL", 115)]).direction, "long");
-  // Top: uptrend → L → LH
-  assertEquals(directionFromSwings([sw(1, "HH", 130), sw(2, "HL", 115), sw(3, "L", 105)]).reason, "HH + L → mixed, no trade (uptrend in doubt — waiting for your LH)");
+  // Uptrend → an L BELOW the last HL → no trade → L + LH = shorts
+  assertEquals(directionFromSwings([sw(1, "HH", 130), sw(2, "HL", 115), sw(3, "L", 105)]).reason, "HH + L (reads as LL) → mixed, no trade (uptrend broken — waiting for your LH)");
   const newDn = directionFromSwings([sw(1, "HH", 130), sw(2, "HL", 115), sw(3, "L", 105), sw(4, "LH", 122)]);
   assertEquals([newDn.direction, newDn.invalidation], ["short", 122]);
+  // No earlier swing of its kind → H / L count as the turn
+  assertEquals(directionFromSwings([sw(1, "L", 100), sw(2, "H", 110)]).reason, "H (reads as HH) + L (reads as LL) → mixed, no trade (downtrend broken — waiting for your HL)");
+});
+
+Deno.test("H / L that did NOT break the prior swing are retracements (owner, 2026-12-24)", () => {
+  // The owner's XAU/USD: LH 3719.88, LL 3628.54, LH 3687.86, LL 3567.61, H 3663.22 — H below the last LH
+  const xau = directionFromSwings([sw(1, "LH", 3719.88), sw(2, "LL", 3628.54), sw(3, "LH", 3687.86), sw(4, "LL", 3567.61), sw(5, "H", 3663.22)]);
+  assertEquals([xau.direction, xau.invalidation, xau.reason], ["short", 3663.22, "H (reads as LH) + LL → shorts only"]);
+  // Mirror: an L above the last HL in an uptrend → longs continue, invalidation at the L
+  const up = directionFromSwings([sw(1, "HL", 100), sw(2, "HH", 120), sw(3, "HL", 108), sw(4, "HH", 130), sw(5, "L", 112)]);
+  assertEquals([up.direction, up.invalidation, up.reason], ["long", 112, "HH + L (reads as HL) → longs only"]);
 });
 
 Deno.test("structureBreak: first closed 1H candle after the latest swing that closes through", () => {

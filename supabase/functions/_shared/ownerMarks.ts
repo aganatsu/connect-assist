@@ -5,9 +5,11 @@
 //           above price resistance — its role is its side of price, never stored.
 //   Swings: marked on the 1H (HH / HL / LH / LL, plus H / L). Direction = the last swing high + the last swing low:
 //           HH + HL → longs only, LH + LL → shorts only, anything else → no trade.
-//           H = the potential FIRST high of a new uptrend (after LH/LL) and counts like an HH; L = the potential first
-//           low of a new downtrend and counts like an LL (owner, 2026-12-24). So LL → H = no trade (shorts stop),
-//           then H + HL = longs; HH → L = no trade, then L + LH = shorts.
+//           H = the potential FIRST high of a new uptrend; L = the potential first low of a new downtrend (owner,
+//           2026-12-24). An H only turns the trend if it is ABOVE the previous swing high (it broke the downtrend):
+//           then it reads like an HH — LL → H = no trade, H + HL = longs. An H BELOW the previous high is just the
+//           downtrend's retracement high: it reads like an LH and shorts continue. Mirror for L (below the previous
+//           low → reads LL, a turn; above it → reads HL, the uptrend continues).
 //           A 1H close through the last HL (longs) / LH (shorts) breaks the owner's structure.
 
 export type LevelTf = "1d" | "4h";
@@ -22,8 +24,17 @@ export const OWNER_LEVEL_COLOR: Record<LevelTf, string> = { "1d": "#ef4444", "4h
 export const OWNER_LEVEL_NAME: Record<LevelTf, string> = { "1d": "Daily", "4h": "4H" };
 
 export const isHighLabel = (l: SwingLabel) => l === "HH" || l === "LH" || l === "H";
-/** For direction: H starts a new uptrend (reads as HH), L starts a new downtrend (reads as LL). */
-const asTrend = (l: SwingLabel): SwingLabel => (l === "H" ? "HH" : l === "L" ? "LL" : l);
+/**
+ * How a swing reads for direction. H: above the previous swing high → HH (a turn), below it → LH (a retracement);
+ * no previous high → HH. L: below the previous swing low → LL (a turn), above it → HL; no previous low → LL.
+ */
+function readAs(w: OwnerSwing, sorted: OwnerSwing[]): SwingLabel {
+  if (w.label !== "H" && w.label !== "L") return w.label;
+  const t = Date.parse(w.barTime);
+  const prev = [...sorted].reverse().find((x) => Date.parse(x.barTime) < t && isHighLabel(x.label) === (w.label === "H"));
+  if (w.label === "H") return !prev || w.price > prev.price ? "HH" : "LH";
+  return !prev || w.price < prev.price ? "LL" : "HL";
+}
 
 /** A swing sits on its candle's high (HH, LH, H) or low (HL, LL, L) — clicks snap there. */
 export function snapSwingPrice(candle: { high: number; low: number }, label: SwingLabel): number {
@@ -66,14 +77,17 @@ export function directionFromSwings(swings: OwnerSwing[]): OwnerDirection {
   if (!lastHigh || !lastLow) {
     return { direction: null, lastHigh, lastLow, invalidation: null, reason: "Mark at least one swing high and one swing low on the 1H" };
   }
-  const hi = asTrend(lastHigh.label), lo = asTrend(lastLow.label), pair = `${lastHigh.label} + ${lastLow.label}`;
+  const hi = readAs(lastHigh, s), lo = readAs(lastLow, s);
+  const tag = (w: OwnerSwing, r: SwingLabel) => (w.label === r ? w.label : `${w.label} (reads as ${r})`);
+  const pair = `${tag(lastHigh, hi)} + ${tag(lastLow, lo)}`;
   if (hi === "HH" && lo === "HL") {
     return { direction: "long", lastHigh, lastLow, invalidation: lastLow.price, reason: `${pair} → longs only` };
   }
   if (hi === "LH" && lo === "LL") {
     return { direction: "short", lastHigh, lastLow, invalidation: lastHigh.price, reason: `${pair} → shorts only` };
   }
-  const why = lastHigh.label === "H" ? " (downtrend in doubt — waiting for your HL)" : lastLow.label === "L" ? " (uptrend in doubt — waiting for your LH)" : "";
+  const why = lastHigh.label === "H" && hi === "HH" ? " (downtrend broken — waiting for your HL)"
+    : lastLow.label === "L" && lo === "LL" ? " (uptrend broken — waiting for your LH)" : "";
   return { direction: null, lastHigh, lastLow, invalidation: null, reason: `${pair} → mixed, no trade${why}` };
 }
 
